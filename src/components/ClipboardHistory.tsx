@@ -120,6 +120,12 @@ export default function ClipboardHistory() {
     recordOptionsRef.current = { paused, userPatterns }
   }, [paused, userPatterns])
 
+  const flash = (message: string) => {
+    setNotice(message)
+    window.clearTimeout(noticeTimer.current)
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 1800)
+  }
+
   // 保存済み履歴の読み込み（Windows版はDPAPI暗号化形式を復号する）。
   // 読み込み前に監視で拾った分は統合して失わない。
   useEffect(() => {
@@ -138,7 +144,6 @@ export default function ClipboardHistory() {
     return () => {
       cancelled = true
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // 保存（少し待ってまとめる。暗号化に失敗したら平文へ落とさず知らせる）
@@ -153,7 +158,6 @@ export default function ClipboardHistory() {
       })
     }, 250)
     return () => window.clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, loaded])
 
   useEffect(() => {
@@ -223,12 +227,6 @@ export default function ClipboardHistory() {
       ?.querySelector('.history-item.cursor')
       ?.scrollIntoView({ block: 'nearest' })
   }, [cursor, visible])
-
-  const flash = (message: string) => {
-    setNotice(message)
-    window.clearTimeout(noticeTimer.current)
-    noticeTimer.current = window.setTimeout(() => setNotice(''), 1800)
-  }
 
   const copyText = async (text: string, message: string) => {
     lastSeenRef.current = text
