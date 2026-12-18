@@ -47,6 +47,7 @@ flowchart TB
     subgraph PITA["pita"]
         subgraph RUST["裏側（Rust） src-tauri/"]
             HOOK["Ctrl 2回押しの見張り<br/>（低レベルキーボードフック）"]
+            LISTEN["クリップボード変化の通知<br/>（WM_CLIPBOARDUPDATE）"]
             PASTE["自動貼り付け<br/>（Ctrl+V を代わりに送る）"]
             DPAPI["履歴の暗号化<br/>（Windows DPAPI）"]
             WINCTL["ウィンドウの表示・非表示・位置"]
@@ -63,7 +64,8 @@ flowchart TB
     HOOK --> WINCTL
     WINCTL -->|"表示する"| UI
     OTHER -->|"コピー"| CLIP
-    CLIP -->|"0.5秒ごとに確認"| BRAIN
+    CLIP -->|"変化を通知"| LISTEN
+    LISTEN -->|"clipboard-changed"| BRAIN
     BRAIN --> EXCLUDE
     EXCLUDE -->|"問題なければ"| STORE
     UI --> BRAIN
@@ -91,17 +93,19 @@ sequenceDiagram
 
     あなた->>他のアプリ: 文章を選択して Ctrl+C
     他のアプリ->>クリップボード: 内容を置く
-    loop 0.5秒ごと
-        pita画面側->>クリップボード: 何か新しいものある？
-    end
+    クリップボード->>pita裏側: 変わったよ（WM_CLIPBOARDUPDATE）
+    pita裏側->>pita画面側: clipboard-changed
+    pita画面側->>クリップボード: 内容を読む
     pita画面側->>pita画面側: 除外ルールで点検<br/>（パスワードらしくないか、一時停止中でないか）
     pita画面側->>保存先: 履歴に追加して保存（暗号化あり）
 ```
 
 ポイント:
 
-- pita は「コピーされた瞬間」を直接は知りません。**0.5秒ごとにクリップボードを覗いて**、
-  前と違う内容があれば「新しくコピーされた」と判断します（ポーリング方式）。
+- pita は Windows の**イベント通知（WM_CLIPBOARDUPDATE）**でコピーの瞬間を知ります。
+  裏側（Rust）のメッセージ専用ウィンドウが通知を受け、画面側へ知らせます。
+  変化がない間は何もしないので、旧来の0.5秒ポーリングより軽く、取りこぼしもありません。
+  イベント登録に失敗した場合だけ、画面側がポーリングにフォールバックします。
 - 覗いた内容はまず**除外ルール**（`src/lib/exclude.ts`）を通ります。
   パスワードらしい文字列、秘密鍵、API トークン、6桁の認証コードなどは記録しません。
   監視を一時停止しているときも記録しません。
@@ -168,7 +172,7 @@ sequenceDiagram
 |---|---|
 | `src/main.tsx` | 起動の入口。画面を描き始める |
 | `src/App.tsx` | 画面の組み立て（履歴画面＋アップデート通知バナー） |
-| `src/components/ClipboardHistory.tsx` | **履歴画面の本体**（約800行）。リスト表示、キー操作、設定パネル、クリップボード監視のタイマーもここ |
+| `src/components/ClipboardHistory.tsx` | **履歴画面の本体**（約800行）。リスト表示、キー操作、設定パネル、クリップボード変化イベントの受信もここ |
 | `src/components/ClipboardHistory.css` | 履歴画面の見た目（色、余白、ライト/ダーク） |
 | `src/components/UpdateBanner.tsx` | 新しいバージョンがあるときの通知バナー |
 | `src/lib/history.ts` | **履歴の頭脳**。追加、検索、並び替え、まとめ貼りの連結、1キー選択、相対時刻表示 |
@@ -188,12 +192,12 @@ Windows と直接話す仕事だけを担当します。ファイルは実質2�
 | ファイル | 役割 |
 |---|---|
 | `src-tauri/src/main.rs` | 起動の入口（6行）。本体を呼ぶだけ |
-| `src-tauri/src/lib.rs` | **裏側の本体**（約390行）。下記の4つの仕事 |
+| `src-tauri/src/lib.rs` | **裏側の本体**。下記の5つの仕事 |
 | `src-tauri/tauri.conf.json` | アプリの設定（名前、ウィンドウサイズ 420×560、常に手前に表示、インストーラ形式） |
 | `src-tauri/Cargo.toml` | 裏側が使う部品（ライブラリ）のリスト |
 | `src-tauri/capabilities/default.json` | 画面側に許可する操作の一覧（クリップボードの読み書きなど）。ここにない操作は画面側からできません |
 
-`lib.rs` の4つの仕事:
+`lib.rs` の5つの仕事:
 
 1. **Ctrl 2回押しの見張り** — Windows の低レベルキーボードフック
    （`WH_KEYBOARD_LL`）。全アプリのキー入力を横で見て、Ctrl の2回押しだけを拾います。
@@ -201,7 +205,10 @@ Windows と直接話す仕事だけを担当します。ファイルは実質2�
    貼り付け先アプリに送ります。
 3. **履歴の暗号化** — DPAPI（`CryptProtectData`）で、あなたの Windows ユーザーだけが
    読める形に暗号化・復号します。
-4. **ウィンドウ制御** — 表示・非表示、表示位置（カーソル近く／中央／前回位置）、
+4. **クリップボード変化の通知** — メッセージ専用ウィンドウを
+   `AddClipboardFormatListener` に登録し、`WM_CLIPBOARDUPDATE` を受けたら
+   画面側へ `clipboard-changed` イベントを送ります。内容の読み取りは画面側です。
+5. **ウィンドウ制御** — 表示・非表示、表示位置（カーソル近く／中央／前回位置）、
    Ctrl+Shift+V の全体ショートカット登録。
 
 画面側から裏側への依頼は5種類だけです（`lib.rs` の `invoke_handler` に登録）:
@@ -303,7 +310,7 @@ pita の裏側は約390行と小さいので、読む・直す範囲も限られ
 | 履歴の上限件数・表示件数 | `src/lib/history.ts` の `MAX_HISTORY` / `DISPLAY_LIMIT` / `MAX_IMAGES` |
 | 並び替えの種類や順序 | `src/lib/history.ts` の `sortHistory` |
 | 除外ルール（何を記録しないか） | `src/lib/exclude.ts` |
-| 監視の間隔（0.5秒） | `src/components/ClipboardHistory.tsx` の監視タイマー |
+| クリップボード監視の仕組み | 裏側 `src-tauri/src/lib.rs` の `clipboard_listener`（通知）と画面側 `ClipboardHistory.tsx` の受信処理 |
 | まとめ貼りのつなぎ方 | `src/lib/history.ts` の `joinForPaste` |
 | FIFO 連続貼り付けの挙動 | `src/lib/fifo.ts` |
 | バックアップ形式 | `src/lib/backup.ts` |
@@ -354,7 +361,7 @@ pita の裏側は約390行と小さいので、読む・直す範囲も限られ
 | Tauri | 画面側と裏側を1つのデスクトップアプリに束ねる枠組み |
 | WebView | アプリの中で Web ページを表示する部品。Windows では Edge のエンジン |
 | コンパイル | プログラムを機械が実行できる形に翻訳すること |
-| ポーリング | 変化がないか、定期的に覗きに行く方式 |
+| ポーリング | 変化がないか、定期的に覗きに行く方式。pita はイベント通知方式で、ポーリングは失敗時のフォールバックのみ |
 | フック | OS の処理の途中に割り込んで通知をもらう仕組み |
 | DPAPI | Windows 標準の暗号化。ログインユーザーに紐づく |
 | localStorage | ブラウザ技術の小さな保管庫。pita の履歴の保存先 |

@@ -342,6 +342,102 @@ mod double_ctrl {
   }
 }
 
+/// クリップボード変化のイベント通知（WM_CLIPBOARDUPDATE）。
+/// メッセージ専用ウィンドウを AddClipboardFormatListener に登録し、
+/// 変化した瞬間だけフロントへ "clipboard-changed" を送る。
+/// 旧来の500msポーリングと違い、変化がない間は何もしない。
+/// 読み取り・除外ルール・反響除外はフロント側の既存処理が担当する。
+#[cfg(target_os = "windows")]
+mod clipboard_listener {
+  use std::sync::OnceLock;
+  use tauri::Emitter;
+  use windows::core::w;
+  use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+  use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+  };
+  use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+  use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PostQuitMessage, RegisterClassExW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_DESTROY, WNDCLASSEXW,
+  };
+
+  static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+  unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+  ) -> LRESULT {
+    match msg {
+      WM_CLIPBOARDUPDATE => {
+        if let Some(app) = APP.get() {
+          let _ = app.emit("clipboard-changed", ());
+        }
+        LRESULT(0)
+      }
+      WM_DESTROY => {
+        PostQuitMessage(0);
+        LRESULT(0)
+      }
+      _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+  }
+
+  pub fn start(app: tauri::AppHandle) {
+    let _ = APP.set(app);
+    std::thread::spawn(|| unsafe {
+      let module = match GetModuleHandleW(None) {
+        Ok(handle) => handle,
+        Err(_) => return,
+      };
+      let hinstance = HINSTANCE(module.0);
+      let class_name = w!("PitaClipboardListener");
+      let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: class_name,
+        ..Default::default()
+      };
+      if RegisterClassExW(&wc) == 0 {
+        return;
+      }
+      // HWND_MESSAGE を親にすると、画面に出ないメッセージ専用ウィンドウになる
+      let hwnd = match CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class_name,
+        w!("pita clipboard listener"),
+        WINDOW_STYLE(0),
+        0,
+        0,
+        0,
+        0,
+        Some(HWND_MESSAGE),
+        None,
+        Some(hinstance),
+        None,
+      ) {
+        Ok(hwnd) => hwnd,
+        Err(_) => return,
+      };
+      if AddClipboardFormatListener(hwnd).is_err() {
+        let _ = DestroyWindow(hwnd);
+        return;
+      }
+      let mut msg = MSG::default();
+      while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }
+      let _ = RemoveClipboardFormatListener(hwnd);
+      let _ = DestroyWindow(hwnd);
+    });
+  }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
@@ -372,6 +468,10 @@ pub fn run() {
       // Ctrl+Shift+V を代替として残す。
       #[cfg(target_os = "windows")]
       double_ctrl::start(app.handle().clone());
+
+      // クリップボード変化のイベント通知（WM_CLIPBOARDUPDATE）
+      #[cfg(target_os = "windows")]
+      clipboard_listener::start(app.handle().clone());
 
       let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
       let handle = app.handle().clone();

@@ -187,39 +187,91 @@ export default function ClipboardHistory() {
   const visible = useMemo(() => filtered.slice(0, DISPLAY_LIMIT), [filtered])
   const pinnedCount = useMemo(() => items.filter((i) => i.pinned).length, [items])
 
-  // OSクリップボード自動監視（Tauri版のみ）。公式プラグインに変更イベントが
-  // ないため 500ms ポーリング。重複は addToHistory が吸収し、自分のコピーは
-  // lastSeenRef で反響を除く。一時停止と除外ルールもここで効く。
-  // Web版は権限上監視できないので貼り付け追加のみ。
+  // OSクリップボード自動監視（Tauri版のみ）。Rust側が Windows の
+  // WM_CLIPBOARDUPDATE を受けて "clipboard-changed" を送るので、
+  // 変化した瞬間だけ読みに行く（旧500msポーリングは廃止）。
+  // 重複は addToHistory が吸収し、自分のコピーは lastSeenRef で反響を除く。
+  // 一時停止と除外ルールもここで効く。Web版は権限上監視できないので
+  // 貼り付け追加のみ。イベント登録に失敗した場合だけ、監視が止まらない
+  // ようポーリングにフォールバックする。
   useEffect(() => {
     if (!isTauri()) return
-    const timer = window.setInterval(() => {
-      readClipboardText()
-        .then(async (text) => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    let timer: number | undefined
+    let capturing = false
+    let pending = false
+
+    const captureOnce = async () => {
+      // コピー直後は所有元がクリップボードを掴んでいて読めないことがある。
+      // 短く数回だけ再試行し、それでも駄目なら次の変化を待つ。
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const text = await readClipboardText()
           if (text.trim()) {
             lastSeenImageRef.current = null
             if (shouldRecord(lastSeenRef.current, text, recordOptionsRef.current)) {
-              lastSeenRef.current = text
               setItems((prev) => addToHistory(prev, text))
-            } else {
-              // 除外・一時停止で拾わなかったものも既読にして再判定を避ける
-              lastSeenRef.current = text
             }
+            // 除外・一時停止で拾わなかったものも既読にして再判定を避ける
+            lastSeenRef.current = text
             return
           }
-          // テキストがなければ画像を試す（一時停止中は記録しない）
-          if (recordOptionsRef.current.paused) return
-          const image = await readClipboardImage()
-          if (image.dataUrl !== lastSeenImageRef.current) {
-            lastSeenImageRef.current = image.dataUrl
-            setItems((prev) => addImageToHistory(prev, image))
+          break
+        } catch {
+          if (attempt < 2) {
+            await new Promise((resolve) => window.setTimeout(resolve, 50))
           }
-        })
-        .catch(() => {
-          // テキストでも画像でもない内容は読めないことがある。無視する。
-        })
-    }, 500)
-    return () => window.clearInterval(timer)
+        }
+      }
+      // テキストがなければ画像を試す（一時停止中は記録しない）
+      if (recordOptionsRef.current.paused) return
+      try {
+        const image = await readClipboardImage()
+        if (image.dataUrl !== lastSeenImageRef.current) {
+          lastSeenImageRef.current = image.dataUrl
+          setItems((prev) => addImageToHistory(prev, image))
+        }
+      } catch {
+        // テキストでも画像でもない内容は読めないことがある。無視する。
+      }
+    }
+
+    // 連続変化で読み取りが重ならないよう、実行中は1回分だけ溜める
+    const capture = () => {
+      if (capturing) {
+        pending = true
+        return
+      }
+      capturing = true
+      void captureOnce().finally(() => {
+        capturing = false
+        if (pending && !disposed) {
+          pending = false
+          capture()
+        }
+      })
+    }
+
+    // 起動時点で入っている分も1回拾う（旧ポーリングと同じ挙動）
+    capture()
+
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) => listen('clipboard-changed', capture))
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {
+        // イベントが使えない環境では監視を止めないためポーリングに戻す
+        if (!disposed) timer = window.setInterval(capture, 500)
+      })
+
+    return () => {
+      disposed = true
+      unlisten?.()
+      window.clearInterval(timer)
+    }
   }, [])
 
   useEffect(() => {

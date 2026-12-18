@@ -35,7 +35,7 @@ npm run tauri build
 
 - 履歴リストUI（クリック/Enterでコピー、タイプで検索、
   Ctrl+クリック複数選択のまとめコピー、↑↓選択、Escクリア）
-- OSクリップボード自動監視（500msポーリング、自分のコピーは除外）
+- OSクリップボード自動監視（WM_CLIPBOARDUPDATEイベント通知、自分のコピーは除外）
 - クイック呼び出し: Ctrl+Shift+V でウィンドウ表示/非表示
   （Clibor の Ctrl 2回押しは代替。理由は docs/windows-build.md）
 - 選択後はウィンドウが隠れて貼り付け先に戻る
