@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { addToHistory, joinForPaste, searchHistory, type HistoryItem } from './history'
+import {
+  addToHistory,
+  joinForPaste,
+  moveSelection,
+  searchHistory,
+  sortHistory,
+  type HistoryItem,
+} from './history'
 
 const item = (id: string, text: string, copiedAt = 0): HistoryItem => ({
   id,
@@ -53,5 +60,53 @@ describe('joinForPaste', () => {
 
   it('未選択なら空文字', () => {
     expect(joinForPaste([item('1', 'a')], new Set())).toBe('')
+  })
+})
+
+describe('sortHistory', () => {
+  const items: HistoryItem[] = [
+    { id: '1', text: 'a', copiedAt: 300, useCount: 1 },
+    { id: '2', text: 'b', copiedAt: 200, useCount: 5 },
+    { id: '3', text: 'c', copiedAt: 100, useCount: 5 },
+  ]
+
+  it('recent は元の並びのまま', () => {
+    expect(sortHistory(items, 'recent').map((i) => i.id)).toEqual(['1', '2', '3'])
+  })
+
+  it('frequent は使用回数の多い順、同数なら新しい順', () => {
+    expect(sortHistory(items, 'frequent').map((i) => i.id)).toEqual(['2', '3', '1'])
+  })
+
+  it('元の配列を変更しない', () => {
+    sortHistory(items, 'frequent')
+    expect(items.map((i) => i.id)).toEqual(['1', '2', '3'])
+  })
+})
+
+describe('moveSelection', () => {
+  it('上下に移動し端で止まる', () => {
+    expect(moveSelection(0, 1, 3)).toBe(1)
+    expect(moveSelection(2, 1, 3)).toBe(2)
+    expect(moveSelection(0, -1, 3)).toBe(0)
+  })
+
+  it('未選択からは先頭または末尾へ', () => {
+    expect(moveSelection(-1, 1, 3)).toBe(0)
+    expect(moveSelection(-1, -1, 3)).toBe(2)
+  })
+
+  it('空リストは -1', () => {
+    expect(moveSelection(0, 1, 0)).toBe(-1)
+  })
+})
+
+describe('shouldRecord', () => {
+  it('新しいテキストだけ記録する', async () => {
+    const { shouldRecord } = await import('./clipboard')
+    expect(shouldRecord(null, 'abc')).toBe(true)
+    expect(shouldRecord('abc', 'abc')).toBe(false)
+    expect(shouldRecord('abc', '  ')).toBe(false)
+    expect(shouldRecord('abc', 'def')).toBe(true)
   })
 })

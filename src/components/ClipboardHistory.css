@@ -55,3 +55,35 @@
 .history-item.selected {
   background: rgba(31, 111, 235, 0.18);
 }
+
+.history-sort {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.history-sort-button {
+  padding: 6px 14px;
+  font-size: 14px;
+  border: 1px solid #bbb;
+  border-radius: 999px;
+  background: none;
+  cursor: pointer;
+}
+
+.history-sort-button.active {
+  background: rgba(31, 111, 235, 0.18);
+  border-color: #1f6feb;
+  font-weight: 600;
+}
+
+.history-item.cursor {
+  background: rgba(127, 127, 127, 0.18);
+  outline: 2px solid #1f6feb;
+  outline-offset: -2px;
+}
+
+.history-use-count {
+  color: #888;
+  font-size: 13px;
+}

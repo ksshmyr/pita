@@ -42,6 +42,27 @@ export function searchHistory(items: HistoryItem[], query: string): HistoryItem[
   })
 }
 
+export type SortMode = 'recent' | 'frequent'
+
+/**
+ * 並び替え。recent は履歴の並び（新しい順）のまま、
+ * frequent は使用回数の多い順（同数なら新しい順）。
+ * 元の配列は変更しない。
+ */
+export function sortHistory(items: HistoryItem[], mode: SortMode): HistoryItem[] {
+  if (mode === 'recent') return items
+  return [...items].sort(
+    (a, b) => b.useCount - a.useCount || b.copiedAt - a.copiedAt,
+  )
+}
+
+/** キーボード選択の移動。端では止まる（循環しない）。空リストは -1。 */
+export function moveSelection(current: number, delta: number, length: number): number {
+  if (length === 0) return -1
+  if (current < 0) return delta > 0 ? 0 : length - 1
+  return Math.min(length - 1, Math.max(0, current + delta))
+}
+
 /**
  * まとめ貼り用に、選択した項目を「コピーした順（古い順）」で連結する。
  * 履歴は新しい順に並んでいるため、選択集合を逆順にたどる。
