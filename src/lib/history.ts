@@ -214,3 +214,27 @@ export function formatRelativeTime(timestamp: number, now: number = Date.now()):
   const date = new Date(timestamp)
   return `${date.getMonth() + 1}/${date.getDate()}`
 }
+
+/** 1件削除する。元に戻す用に、削除した項目と元の位置も返す。 */
+export function removeFromHistory(
+  items: HistoryItem[],
+  id: string,
+): { items: HistoryItem[]; removed?: { item: HistoryItem; index: number } } {
+  const index = items.findIndex((item) => item.id === id)
+  if (index < 0) return { items }
+  return {
+    items: items.filter((item) => item.id !== id),
+    removed: { item: items[index], index },
+  }
+}
+
+/** 削除した項目を元の位置へ戻す。既にあれば何もしない。 */
+export function restoreToHistory(
+  items: HistoryItem[],
+  removed: { item: HistoryItem; index: number },
+): HistoryItem[] {
+  if (items.some((item) => item.id === removed.item.id)) return items
+  const next = [...items]
+  next.splice(Math.min(removed.index, next.length), 0, removed.item)
+  return trimToLimit(next)
+}

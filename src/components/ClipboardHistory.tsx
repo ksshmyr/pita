@@ -7,6 +7,8 @@ import {
   indexForQuickKey,
   joinForPaste,
   moveSelection,
+  removeFromHistory,
+  restoreToHistory,
   quickKeyForIndex,
   searchHistory,
   setSnippetMeta,
@@ -60,6 +62,7 @@ const SORT_KEY = 'pita-sort-mode'
 const PAUSED_KEY = 'pita-paused'
 const PATTERNS_KEY = 'pita-exclude-patterns'
 const POSITION_KEY = 'pita-display-position'
+const AUTO_PASTE_KEY = 'pita-auto-paste'
 
 function loadDisplayPosition(): DisplayPositionMode {
   const saved = localStorage.getItem(POSITION_KEY)
@@ -84,6 +87,11 @@ export default function ClipboardHistory() {
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
   const [notice, setNotice] = useState('')
+  const [undoRemoved, setUndoRemoved] =
+    useState<{ item: HistoryItem; index: number } | null>(null)
+  const [autoPasteDefault, setAutoPasteDefault] = useState(
+    () => localStorage.getItem(AUTO_PASTE_KEY) !== '0',
+  )
   const [sortMode, setSortMode] = useState<SortMode>(loadSortMode)
   const [cursor, setCursor] = useState(0)
   const [paused, setPaused] = useState(() => localStorage.getItem(PAUSED_KEY) === '1')
@@ -120,10 +128,14 @@ export default function ClipboardHistory() {
     recordOptionsRef.current = { paused, userPatterns }
   }, [paused, userPatterns])
 
-  const flash = (message: string) => {
+  const flash = (message: string, keepUndo = false) => {
+    if (!keepUndo) setUndoRemoved(null)
     setNotice(message)
     window.clearTimeout(noticeTimer.current)
-    noticeTimer.current = window.setTimeout(() => setNotice(''), 1800)
+    noticeTimer.current = window.setTimeout(() => {
+      setNotice('')
+      setUndoRemoved(null)
+    }, keepUndo ? 6000 : 1800)
   }
 
   // 保存済み履歴の読み込み（Windows版はDPAPI暗号化形式を復号する）。
@@ -173,6 +185,9 @@ export default function ClipboardHistory() {
   useEffect(() => {
     localStorage.setItem(PATTERNS_KEY, patternsText)
   }, [patternsText])
+  useEffect(() => {
+    localStorage.setItem(AUTO_PASTE_KEY, autoPasteDefault ? '1' : '0')
+  }, [autoPasteDefault])
 
   useEffect(() => {
     searchRef.current?.focus()
@@ -286,9 +301,11 @@ export default function ClipboardHistory() {
     flash(message)
   }
 
-  // 選択したらコピーして隠れ、自動で貼り付ける（既定ON）。
-  // Alt併用ではコピーのみで戻る（クリボー式の逆転）。
-  const copyAndHide = (item: HistoryItem, autoPaste = true) => {
+  // 選択したらコピーして隠れる。自動貼り付けは設定の既定に従い、
+  // Alt併用で逆転する（クリボー式）。FIFOは明示操作なので常に貼る。
+  const copyAndHide = (item: HistoryItem, mode: 'default' | 'invert' | 'paste' = 'default') => {
+    const autoPaste =
+      mode === 'paste' ? true : mode === 'invert' ? !autoPasteDefault : autoPasteDefault
     const write =
       item.kind === 'image' && item.imageDataUrl
         ? writeClipboardImage(item.imageDataUrl).then(() => {
@@ -336,6 +353,29 @@ export default function ClipboardHistory() {
     })
   }
 
+  const deleteItem = (item: HistoryItem) => {
+    const { items: next, removed } = removeFromHistory(items, item.id)
+    if (!removed) return
+    setItems(next)
+    setSelected((prev) => {
+      const copy = new Set(prev)
+      copy.delete(item.id)
+      return copy
+    })
+    setCursor((prev) => Math.max(0, Math.min(prev, visible.length - 2)))
+    setUndoRemoved(removed)
+    flash('1件削除しました', true)
+    searchRef.current?.focus()
+  }
+
+  const undoDelete = () => {
+    if (!undoRemoved) return
+    setItems((prev) => restoreToHistory(prev, undoRemoved))
+    setUndoRemoved(null)
+    flash('元に戻しました')
+    searchRef.current?.focus()
+  }
+
   const handleItemClick = (
     event: React.MouseEvent,
     item: HistoryItem,
@@ -356,7 +396,7 @@ export default function ClipboardHistory() {
       toggleSelected(item)
       return
     }
-    copyAndHide(item, !event.altKey)
+    copyAndHide(item, event.altKey ? 'invert' : 'default')
   }
 
   const startEditing = (item: HistoryItem) => {
@@ -393,7 +433,7 @@ export default function ClipboardHistory() {
     }
     const advanced = fifoAdvance(queue)
     setQueue(fifoDone(advanced) ? null : advanced)
-    copyAndHide(current)
+    copyAndHide(current, 'paste')
   }
 
   const undoQueue = () => {
@@ -458,7 +498,7 @@ export default function ClipboardHistory() {
       const item = visible[cursor]
       if (item) {
         event.preventDefault()
-        copyAndHide(item, false)
+        copyAndHide(item, 'invert')
       }
     } else if (event.altKey && !inEditor) {
       const index = indexForQuickKey(event.key)
@@ -467,6 +507,21 @@ export default function ClipboardHistory() {
         event.preventDefault()
         copyAndHide(item)
       }
+    } else if (event.key === 'Delete' && !inEditor && !query) {
+      // 検索文字の削除と衝突しないよう、クエリが空のときだけ行を消す
+      const item = visible[cursor]
+      if (item) {
+        event.preventDefault()
+        deleteItem(item)
+      }
+    } else if (
+      event.key.toLowerCase() === 'z' &&
+      (event.ctrlKey || event.metaKey) &&
+      undoRemoved &&
+      !inEditor
+    ) {
+      event.preventDefault()
+      undoDelete()
     } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !inEditor) {
       event.preventDefault()
       setCursor((prev) =>
@@ -579,6 +634,14 @@ export default function ClipboardHistory() {
             />
             監視を一時停止する（Ctrl+Shift+X）
           </label>
+          <label className="settings-row">
+            <input
+              type="checkbox"
+              checked={autoPasteDefault}
+              onChange={(e) => setAutoPasteDefault(e.target.checked)}
+            />
+            選んだら自動で貼り付ける（Alt併用で逆転）
+          </label>
           <p className="settings-note">
             パスワードらしい文字列・トークン・秘密鍵・6桁コードは、既定で記録しません。
             追加で除外したいものは、正規表現を1行に1つ書いてください。
@@ -653,6 +716,21 @@ export default function ClipboardHistory() {
               />
             </div>
           </div>
+          <div className="settings-group">
+            <span className="settings-label">キー操作一覧</span>
+            <dl className="key-list">
+              <div><dt>Ctrl 2回押し</dt><dd>呼び出し（代替 Ctrl+Shift+V）</dd></div>
+              <div><dt>↑↓ / Enter</dt><dd>選んで貼り付け（設定でコピーのみに変更可）</dd></div>
+              <div><dt>Alt+Enter / Alt+クリック</dt><dd>自動貼り付けを逆転</dd></div>
+              <div><dt>Alt+1〜9・a〜z</dt><dd>その行を即選択</dd></div>
+              <div><dt>Ctrl/Shift+クリック</dt><dd>まとめ選択</dd></div>
+              <div><dt>Tab</dt><dd>新しい順 / よく使う順 / 定型文</dd></div>
+              <div><dt>Ctrl+P</dt><dd>定型文にピン留め</dd></div>
+              <div><dt>Delete</dt><dd>行を削除（検索が空のとき）・Ctrl+Zで元に戻す</dd></div>
+              <div><dt>Ctrl+Shift+X</dt><dd>監視の一時停止</dd></div>
+              <div><dt>Esc</dt><dd>クリア → 閉じる</dd></div>
+            </dl>
+          </div>
         </div>
       )}
 
@@ -713,6 +791,7 @@ export default function ClipboardHistory() {
                 title={item.kind === 'image' ? '画像' : item.text}
                 role="button"
                 tabIndex={-1}
+                aria-current={index === cursor || undefined}
               >
                 <span className="quick-key" title={`Alt+${quickKeyForIndex(index)} で即選択`} aria-hidden="true">
                   {quickKeyForIndex(index)}
@@ -727,6 +806,11 @@ export default function ClipboardHistory() {
                     </span>
                   ) : (
                     <span className="item-text">{item.text.split('\n')[0]}</span>
+                  )}
+                  {index === cursor && lines > 1 && (
+                    <span className="item-preview">
+                      {item.text.split('\n').slice(1, 3).join('\n')}
+                    </span>
                   )}
                   {(item.note || (item.group && sortMode !== 'snippets')) && (
                     <span className="item-note">
@@ -764,6 +848,18 @@ export default function ClipboardHistory() {
                     }}
                   >
                     ✎
+                  </button>
+                  <button
+                    type="button"
+                    className="delete-button"
+                    title="この行を削除（Delete・元に戻せます）"
+                    aria-label="この行を削除"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      deleteItem(item)
+                    }}
+                  >
+                    ×
                   </button>
                 </span>
                 {selected.has(item.id) && (
@@ -848,19 +944,29 @@ export default function ClipboardHistory() {
           className="status-hints"
           title="↑↓ 選択 · Enter 貼り付け · Alt+Enter コピーのみ · Alt+数字/文字 即選択 · Ctrl/Shift+クリック まとめ選択 · Tab 並び替え · Esc 閉じる"
         >
-          Enter 貼る · Alt+キー 即選択
+          {autoPasteDefault ? 'Enter 貼る' : 'Enter コピー'} · Alt+キー 即選択
         </span>
         <button
           type="button"
           className="status-settings"
           onClick={() => setShowSettings((prev) => !prev)}
           aria-label="除外と監視の設定"
+          aria-expanded={showSettings}
           title="除外と監視の設定"
         >
           ⚙
         </button>
       </footer>
-      {notice && <div className="history-notice" role="status">{notice}</div>}
+      {notice && (
+        <div className="history-notice" role="status">
+          <span>{notice}</span>
+          {undoRemoved && (
+            <button type="button" className="notice-undo" onClick={undoDelete}>
+              元に戻す
+            </button>
+          )}
+        </div>
+      )}
     </section>
   )
 }

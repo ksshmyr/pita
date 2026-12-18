@@ -508,3 +508,128 @@ textarea:focus-visible {
   display: flex;
   gap: 8px;
 }
+
+/* --- ui_polish: 批評→修正→taste→動き（2026-12-18） --- */
+/* 設定パネルは小窓でも溢れないようスクロールさせる */
+.settings-panel {
+  overflow-y: auto;
+  max-height: 62svh;
+  scrollbar-width: thin;
+}
+/* 操作対象を大きく。不可視ボタンがフォーカスだけ受ける状態を避ける */
+.item-actions {
+  visibility: hidden;
+}
+.history-item:hover .item-actions,
+.history-item.cursor .item-actions,
+.history-item.pinned .item-actions,
+.history-item:focus-within .item-actions {
+  visibility: visible;
+  opacity: 1;
+}
+.pin-button,
+.edit-button,
+.delete-button {
+  min-width: 26px;
+  min-height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: none;
+  color: var(--pita-faint);
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 2px;
+  line-height: 1;
+}
+.delete-button:hover {
+  color: var(--pita-warn);
+  background: var(--pita-accent-soft);
+}
+.pin-button:hover,
+.edit-button:hover {
+  background: var(--pita-accent-soft);
+}
+/* カーソル行の複数行プレビュー */
+.item-preview {
+  color: var(--pita-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+/* キー操作一覧 */
+.key-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.key-list div {
+  display: flex;
+  gap: 10px;
+}
+.key-list dt {
+  flex: none;
+  min-width: 132px;
+  font-family: var(--pita-mono);
+  font-size: 12px;
+  color: var(--pita-text);
+}
+.key-list dd {
+  margin: 0;
+  color: var(--pita-muted);
+}
+/* トーストの元に戻す */
+.history-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  pointer-events: auto;
+}
+.notice-undo {
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 2px 0;
+}
+/* 動き: 目的のある最小限。カーソル移動と押下感だけ */
+.history-item {
+  transition: background-color 80ms ease-out;
+}
+button {
+  transition: background-color 80ms ease-out, transform 60ms ease-out;
+}
+button:active {
+  transform: scale(0.97);
+}
+@media (prefers-reduced-motion: reduce) {
+  .history-item,
+  button {
+    transition: none;
+  }
+  button:active {
+    transform: none;
+  }
+}
+/* taste: 密度と階層の微調整 */
+.history-item {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.item-meta {
+  font-size: 12px;
+}
+.search-count {
+  font-variant-numeric: tabular-nums;
+}

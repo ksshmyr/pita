@@ -211,3 +211,21 @@ describe('画像履歴', () => {
     expect(joinForPaste(items, ids)).toBe('hello')
   })
 })
+
+describe('削除と元に戻す', () => {
+  it('削除した項目を元の位置へ戻せる', async () => {
+    const { removeFromHistory, restoreToHistory } = await import('./history')
+    const items = [item('1', 'a'), item('2', 'b'), item('3', 'c')]
+    const { items: after, removed } = removeFromHistory(items, '2')
+    expect(after.map((i) => i.id)).toEqual(['1', '3'])
+    expect(removed?.item.text).toBe('b')
+    expect(restoreToHistory(after, removed!).map((i) => i.id)).toEqual(['1', '2', '3'])
+  })
+
+  it('存在しないIDの削除と二重復元は何もしない', async () => {
+    const { removeFromHistory, restoreToHistory } = await import('./history')
+    const items = [item('1', 'a')]
+    expect(removeFromHistory(items, 'x').items).toBe(items)
+    expect(restoreToHistory(items, { item: item('1', 'a'), index: 0 })).toBe(items)
+  })
+})

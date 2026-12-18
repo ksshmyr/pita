@@ -123,6 +123,7 @@ test('一時停止トグル: 停止中は貼り付けても記録されない', 
 test('ピン留めして定型文ビューに表示される', async ({ page }) => {
   await paste(page, 'お世話になっております')
   await paste(page, '一時的なメモ')
+  await page.locator('.history-item').nth(1).hover()
   await page.locator('.history-item').nth(1).locator('.pin-button').click()
   await expect(page.locator('.history-notice')).toContainText('ピン留めしました')
   // Tabで 新しい順 → よく使う順 → 定型文
@@ -155,4 +156,36 @@ test('FIFOキュー: コピーした順に1件ずつ貼れる', async ({ page })
   await page.keyboard.press('Enter')
   await expect.poll(() => clipboardText(page)).toBe('最後に貼る')
   await expect(page.locator('.queue-bar')).toHaveCount(0)
+})
+
+test('行削除と元に戻す: Deleteキーとトーストで回復できる', async ({ page }) => {
+  await paste(page, '消す行')
+  await paste(page, '残す行')
+  await expect(itemTexts(page)).toHaveText(['残す行', '消す行'])
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Delete')
+  await expect(itemTexts(page)).toHaveText(['残す行'])
+  await expect(page.locator('.history-notice')).toContainText('1件削除しました')
+  await page.locator('.notice-undo').click()
+  await expect(itemTexts(page)).toHaveText(['残す行', '消す行'])
+  // ×ボタンでも消せて、Ctrl+Zでも戻せる
+  await page.locator('.history-item').nth(0).locator('.delete-button').click()
+  await expect(itemTexts(page)).toHaveText(['消す行'])
+  await page.keyboard.press('Control+Z')
+  await expect(itemTexts(page)).toHaveText(['残す行', '消す行'])
+})
+
+test('設定: キー操作一覧と自動貼り付けの既定切替', async ({ page }) => {
+  await paste(page, '複数行のメモ\n二行目です\n三行目です')
+  // カーソル行プレビューに二行目が出る
+  await expect(page.locator('.item-preview')).toContainText('二行目です')
+  await page.locator('.status-settings').click()
+  await expect(page.locator('.key-list')).toContainText('Ctrl 2回押し')
+  await expect(page.locator('.key-list')).toContainText('Delete')
+  const autoPaste = page.getByLabel(/選んだら自動で貼り付ける/)
+  await expect(autoPaste).toBeChecked()
+  await autoPaste.uncheck()
+  await expect(page.locator('.status-hints')).toContainText('Enter コピー')
+  await page.reload()
+  await expect(page.locator('.status-hints')).toContainText('Enter コピー')
 })
