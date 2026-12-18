@@ -8,14 +8,15 @@
   --pita-bg: #fafaf8;
   --pita-surface: #ffffff;
   --pita-text: #1c1e21;
-  --pita-muted: #7a7f87;
-  --pita-faint: #a8adb5;
+  --pita-muted: #5b626b;
+  --pita-faint: #666e77;
   --pita-border: #e6e4de;
   --pita-accent: #0f766e;
   --pita-accent-soft: rgba(15, 118, 110, 0.1);
   --pita-cursor: rgba(15, 118, 110, 0.13);
   --pita-selected: rgba(15, 118, 110, 0.07);
   --pita-warn: #b45309;
+  --pita-on-accent: #ffffff;
   --pita-font: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP",
     "Yu Gothic UI", "Segoe UI", sans-serif;
   --pita-mono: "SF Mono", "Cascadia Mono", Consolas, "Noto Sans Mono", monospace;
@@ -41,13 +42,14 @@
     --pita-surface: #1f2226;
     --pita-text: #eceef0;
     --pita-muted: #9aa1a9;
-    --pita-faint: #6b7280;
+    --pita-faint: #8a929c;
     --pita-border: #2c3036;
     --pita-accent: #2dd4bf;
     --pita-accent-soft: rgba(45, 212, 191, 0.12);
     --pita-cursor: rgba(45, 212, 191, 0.16);
     --pita-selected: rgba(45, 212, 191, 0.08);
     --pita-warn: #fbbf24;
+    --pita-on-accent: #06231f;
   }
 }
 
@@ -159,7 +161,7 @@
   border: none;
   border-radius: 6px;
   background: var(--pita-accent);
-  color: #fff;
+  color: var(--pita-on-accent);
   font: inherit;
   font-size: 13px;
   padding: 6px 14px;
@@ -192,6 +194,7 @@
 }
 .history-item.cursor {
   background: var(--pita-cursor);
+  box-shadow: inset 3px 0 0 var(--pita-text);
 }
 .history-item.selected {
   background: var(--pita-selected);
@@ -211,9 +214,6 @@
   border-radius: 4px;
   padding: 1px 0;
   background: var(--pita-surface);
-}
-.quick-key.dim {
-  opacity: 0.35;
 }
 .item-main {
   flex: 1;
@@ -301,7 +301,7 @@
   border: none;
   border-radius: 8px;
   background: var(--pita-accent);
-  color: #fff;
+  color: var(--pita-on-accent);
   font: inherit;
   font-size: 14px;
   font-weight: 600;
@@ -390,4 +390,121 @@
   border: 1px solid var(--pita-border);
   border-radius: 4px;
   background: var(--pita-surface);
+}
+
+button:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--pita-accent);
+  outline-offset: 1px;
+}
+.snippet-cancel {
+  border: 1px solid var(--pita-border);
+  border-radius: 6px;
+  background: none;
+  color: var(--pita-muted);
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+.empty-keys {
+  font-size: 12.5px;
+  line-height: 1.9;
+}
+
+/* FIFOキュー */
+.queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--pita-accent-soft);
+  border-bottom: 1px solid var(--pita-border);
+  font-size: 12.5px;
+}
+.queue-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.queue-paste {
+  flex: none;
+  border: none;
+  border-radius: 6px;
+  background: var(--pita-accent);
+  color: var(--pita-on-accent);
+  font: inherit;
+  font-weight: 600;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.queue-button {
+  flex: none;
+  border: 1px solid var(--pita-border);
+  border-radius: 6px;
+  background: var(--pita-surface);
+  color: var(--pita-text);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.queue-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* まとめコピー＋FIFO */
+.join-actions {
+  display: flex;
+  gap: 8px;
+  margin: 8px 14px;
+}
+.join-actions .history-join {
+  flex: 1;
+  margin: 0;
+}
+.history-fifo {
+  flex: 1;
+  padding: 9px 16px;
+  border: 1px solid var(--pita-accent);
+  border-radius: 8px;
+  background: var(--pita-surface);
+  color: var(--pita-accent);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* 設定: 表示位置・バックアップ */
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--pita-border);
+  padding-top: 10px;
+}
+.settings-label {
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.position-options {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.position-option {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.backup-actions {
+  display: flex;
+  gap: 8px;
 }
