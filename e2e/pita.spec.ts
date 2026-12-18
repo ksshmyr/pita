@@ -189,3 +189,76 @@ test('設定: キー操作一覧と自動貼り付けの既定切替', async ({ 
   await page.reload()
   await expect(page.locator('.status-hints')).toContainText('Enter コピー')
 })
+
+test('定型文: 追加・編集・削除がエディタでできる', async ({ page }) => {
+  // Tabで定型文ビューへ（新しい順 → よく使う順 → 定型文）
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.status-sort')).toHaveText('定型文')
+  await expect(page.locator('.empty-state')).toContainText('定型文はまだありません')
+
+  await page.locator('.snippet-add').click()
+  await page.getByLabel('定型文のグループ').fill('連絡')
+  await page.getByLabel('定型文のメモ').fill('挨拶')
+  await page.getByLabel('定型文の本文').fill('お世話になっております。\n久門です。')
+  await page.locator('.snippet-save').click()
+  await expect(page.locator('.history-notice')).toContainText('定型文に保存しました')
+  await expect(page.locator('.group-header')).toHaveText('連絡')
+  await expect(itemTexts(page)).toHaveText(['お世話になっております。'])
+
+  // メモで検索して、Enterで本文全体がコピーされる（履歴と同じ操作感）
+  await page.locator('.history-search').fill('挨拶')
+  await expect(itemTexts(page)).toHaveCount(1)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => clipboardText(page)).toBe('お世話になっております。\n久門です。')
+  await page.keyboard.press('Escape')
+
+  // ✎で本文を編集
+  await page.locator('.history-item').first().hover()
+  await page.locator('.edit-button').first().click()
+  await page.getByLabel('定型文の本文').fill('お世話になっております。\n久門隼也です。')
+  await page.locator('.snippet-save').click()
+  await page.keyboard.press('Enter')
+  await expect.poll(() => clipboardText(page)).toBe('お世話になっております。\n久門隼也です。')
+
+  // エディタから削除して、元に戻す
+  await page.locator('.history-item').first().hover()
+  await page.locator('.edit-button').first().click()
+  await page.locator('.snippet-delete').click()
+  await expect(itemTexts(page)).toHaveCount(0)
+  await page.locator('.notice-undo').click()
+  await expect(itemTexts(page)).toHaveText(['お世話になっております。'])
+})
+
+test('定型文CSV: Shift_JIS取り込みと書き出し', async ({ page }) => {
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.status-sort')).toHaveText('定型文')
+
+  // 「グループ,メモ,本文\n連絡,挨拶,こんにちは\n住所,,東京都\n」のShift_JIS
+  const sjisCsv = Buffer.from(
+    '834f838b815b83762c838183822c967b95b60a' +
+      '9841978d2c88a58e412c82b182f182c982bf82cd0a' +
+      '8f5a8f8a2c2c938c8b9e93730a',
+    'hex',
+  )
+  await page.locator('input[accept=".csv,text/csv"]').setInputFiles({
+    name: 'templates.csv',
+    mimeType: 'text/csv',
+    buffer: sjisCsv,
+  })
+  await expect(page.locator('.history-notice')).toContainText('追加2件')
+  await expect(page.locator('.group-header')).toHaveText(['住所', '連絡'])
+  await expect(itemTexts(page)).toHaveText(['東京都', 'こんにちは'])
+
+  // 書き出しはBOM付きUTF-8で、読み戻せる形
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'CSV書き出し' }).click()
+  const download = await downloadPromise
+  const path = await download.path()
+  const { readFileSync } = await import('node:fs')
+  const csv = readFileSync(path!, 'utf-8')
+  expect(csv).toContain('グループ,メモ,本文')
+  expect(csv).toContain('連絡,挨拶,こんにちは')
+  expect(csv).toContain('住所,,東京都')
+})

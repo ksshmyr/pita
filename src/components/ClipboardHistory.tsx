@@ -11,7 +11,6 @@ import {
   restoreToHistory,
   quickKeyForIndex,
   searchHistory,
-  setSnippetMeta,
   SORT_LABELS,
   SORT_MODES,
   sortHistory,
@@ -56,6 +55,15 @@ import {
   parseBackup,
 } from '../lib/backup'
 import { loadStoredHistory, saveStoredHistory } from '../lib/storage'
+import {
+  createSnippet,
+  decodeCsvBytes,
+  importTemplates,
+  parseTemplatesCsv,
+  snippetGroups,
+  templatesToCsv,
+  updateSnippet,
+} from '../lib/templates'
 import './ClipboardHistory.css'
 
 const SORT_KEY = 'pita-sort-mode'
@@ -99,15 +107,19 @@ export default function ClipboardHistory() {
     () => localStorage.getItem(PATTERNS_KEY) ?? '',
   )
   const [showSettings, setShowSettings] = useState(false)
-  const [editingId, setEditingId] = useState<string | null>(null)
+  // 定型文エディタ: 項目id、'new'（新規追加）、null（閉じている）
+  const [editingId, setEditingId] = useState<string | 'new' | null>(null)
   const [editGroup, setEditGroup] = useState('')
   const [editNote, setEditNote] = useState('')
+  const [editText, setEditText] = useState('')
   const [now, setNow] = useState(() => Date.now())
   const [displayPosition, setDisplayPositionMode] =
     useState<DisplayPositionMode>(loadDisplayPosition)
   const [queue, setQueue] = useState<FifoQueue | null>(null)
   const [backupPassphrase, setBackupPassphrase] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const csvInputRef = useRef<HTMLInputElement>(null)
+  const editTextRef = useRef<HTMLTextAreaElement>(null)
   const saveErrorShownRef = useRef(false)
   const listRef = useRef<HTMLUListElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -188,6 +200,10 @@ export default function ClipboardHistory() {
   useEffect(() => {
     localStorage.setItem(AUTO_PASTE_KEY, autoPasteDefault ? '1' : '0')
   }, [autoPasteDefault])
+
+  useEffect(() => {
+    if (editingId !== null) editTextRef.current?.focus()
+  }, [editingId])
 
   useEffect(() => {
     searchRef.current?.focus()
@@ -329,6 +345,8 @@ export default function ClipboardHistory() {
   }
 
   const handlePaste = (event: React.ClipboardEvent) => {
+    // エディタや設定の入力欄への貼り付けは通常の編集として通す
+    if ((event.target as HTMLElement).closest('.snippet-editor, .settings-panel')) return
     const text = event.clipboardData.getData('text')
     if (!text) return
     event.preventDefault()
@@ -403,14 +421,76 @@ export default function ClipboardHistory() {
     setEditingId(item.id)
     setEditGroup(item.group ?? '')
     setEditNote(item.note ?? '')
+    setEditText(item.text)
+  }
+
+  const startNewSnippet = () => {
+    setEditingId('new')
+    setEditGroup('')
+    setEditNote('')
+    setEditText('')
   }
 
   const saveEditing = () => {
     if (!editingId) return
-    setItems((prev) => setSnippetMeta(prev, editingId, { group: editGroup, note: editNote }))
+    if (!editText.trim()) {
+      flash('本文を入力してください')
+      editTextRef.current?.focus()
+      return
+    }
+    const draft = { group: editGroup, note: editNote, text: editText }
+    setItems((prev) =>
+      editingId === 'new' ? createSnippet(prev, draft) : updateSnippet(prev, editingId, draft),
+    )
     setEditingId(null)
     flash('定型文に保存しました')
     searchRef.current?.focus()
+  }
+
+  const deleteEditing = () => {
+    if (!editingId || editingId === 'new') return
+    const item = items.find((i) => i.id === editingId)
+    setEditingId(null)
+    if (item) deleteItem(item)
+  }
+
+  // 定型文CSV: 取り込みはUTF-8/Shift_JIS両対応、書き出しはExcel向けにBOM付きUTF-8
+  const importCsv = async (file: File) => {
+    try {
+      const text = decodeCsvBytes(new Uint8Array(await file.arrayBuffer()))
+      const { rows, skipped } = parseTemplatesCsv(text)
+      if (rows.length === 0) {
+        flash('取り込める定型文がありませんでした（グループ,メモ,本文 のCSV）')
+        return
+      }
+      const result = importTemplates(items, rows)
+      setItems(result.items)
+      setSortMode('snippets')
+      setCursor(0)
+      flash(
+        `CSV取り込み: 追加${result.added}件・更新${result.updated}件` +
+          (skipped > 0 ? `・本文なし${skipped}件を飛ばしました` : ''),
+      )
+    } catch {
+      flash('CSVを読み込めませんでした')
+    }
+  }
+
+  const exportCsv = () => {
+    if (pinnedCount === 0) {
+      flash('書き出す定型文がまだありません')
+      return
+    }
+    const blob = new Blob(['\uFEFF' + templatesToCsv(items)], {
+      type: 'text/csv;charset=utf-8',
+    })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `pita-templates-${new Date().toISOString().slice(0, 10)}.csv`
+    anchor.click()
+    URL.revokeObjectURL(url)
+    flash(`定型文${pinnedCount}件をCSVに書き出しました`)
   }
 
   // FIFO連続貼り付け: 選択をコピーした順に1件ずつ貼る。
@@ -566,7 +646,7 @@ export default function ClipboardHistory() {
 
   const emptyMessage =
     sortMode === 'snippets' && pinnedCount === 0
-      ? '定型文はまだありません。履歴の行で Ctrl+P か ★ を押すとピン留めできます。'
+      ? '定型文はまだありません。「＋ 定型文を追加」かCSV取り込み、履歴の行で Ctrl+P か ★ を押すと作れます。'
       : items.length === 0
         ? 'コピーすると、ここに溜まります。'
         : null
@@ -726,6 +806,7 @@ export default function ClipboardHistory() {
               <div><dt>Ctrl/Shift+クリック</dt><dd>まとめ選択</dd></div>
               <div><dt>Tab</dt><dd>新しい順 / よく使う順 / 定型文</dd></div>
               <div><dt>Ctrl+P</dt><dd>定型文にピン留め</dd></div>
+              <div><dt>✎ / 定型文ビュー</dt><dd>定型文の追加・編集・CSV入出力</dd></div>
               <div><dt>Delete</dt><dd>行を削除（検索が空のとき）・Ctrl+Zで元に戻す</dd></div>
               <div><dt>Ctrl+Shift+X</dt><dd>監視の一時停止</dd></div>
               <div><dt>Esc</dt><dd>クリア → 閉じる</dd></div>
@@ -734,35 +815,99 @@ export default function ClipboardHistory() {
         </div>
       )}
 
-      {editingId && (
-        <div className="snippet-editor">
-          <input
-            className="snippet-field"
-            type="text"
-            placeholder="グループ（例: 連絡）"
-            value={editGroup}
-            onChange={(e) => setEditGroup(e.target.value)}
-            aria-label="定型文のグループ"
-          />
-          <input
-            className="snippet-field"
-            type="text"
-            placeholder="メモ（検索対象）"
-            value={editNote}
-            onChange={(e) => setEditNote(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') saveEditing() }}
-            aria-label="定型文のメモ"
-          />
-          <button type="button" className="snippet-save" onClick={saveEditing}>
-            保存
+      {sortMode === 'snippets' && !editingId && (
+        <div className="snippet-actions">
+          <button type="button" className="snippet-add" onClick={startNewSnippet}>
+            ＋ 定型文を追加
           </button>
           <button
             type="button"
-            className="snippet-cancel"
-            onClick={() => { setEditingId(null); searchRef.current?.focus() }}
+            className="queue-button"
+            onClick={() => csvInputRef.current?.click()}
+            title="グループ名,メモ,本文 のCSVを取り込みます（UTF-8 / Shift_JIS）"
           >
-            やめる
+            CSV取り込み
           </button>
+          <button type="button" className="queue-button" onClick={exportCsv}>
+            CSV書き出し
+          </button>
+          <input
+            ref={csvInputRef}
+            type="file"
+            accept=".csv,text/csv"
+            hidden
+            aria-label="定型文CSVファイルを選ぶ"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) void importCsv(file)
+              e.target.value = ''
+            }}
+          />
+        </div>
+      )}
+
+      {editingId && (
+        <div className="snippet-editor">
+          <div className="snippet-editor-row">
+            <input
+              className="snippet-field"
+              type="text"
+              placeholder="グループ（例: 連絡）"
+              value={editGroup}
+              onChange={(e) => setEditGroup(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') saveEditing() }}
+              list="snippet-groups"
+              aria-label="定型文のグループ"
+            />
+            <datalist id="snippet-groups">
+              {snippetGroups(items).map((group) => (
+                <option key={group} value={group} />
+              ))}
+            </datalist>
+            <input
+              className="snippet-field"
+              type="text"
+              placeholder="メモ（検索対象）"
+              value={editNote}
+              onChange={(e) => setEditNote(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') saveEditing() }}
+              aria-label="定型文のメモ"
+            />
+          </div>
+          <textarea
+            ref={editTextRef}
+            className="snippet-body"
+            placeholder="定型文の本文（Ctrl+Enterで保存）"
+            value={editText}
+            onChange={(e) => setEditText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) saveEditing()
+            }}
+            rows={4}
+            aria-label="定型文の本文"
+          />
+          <div className="snippet-editor-row">
+            <button type="button" className="snippet-save" onClick={saveEditing}>
+              {editingId === 'new' ? '追加する' : '保存'}
+            </button>
+            <button
+              type="button"
+              className="snippet-cancel"
+              onClick={() => { setEditingId(null); searchRef.current?.focus() }}
+            >
+              やめる
+            </button>
+            {editingId !== 'new' && (
+              <button
+                type="button"
+                className="snippet-delete"
+                onClick={deleteEditing}
+                title="この定型文を削除します（元に戻せます）"
+              >
+                削除
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -840,8 +985,8 @@ export default function ClipboardHistory() {
                   <button
                     type="button"
                     className="edit-button"
-                    title="グループとメモを編集"
-                    aria-label="グループとメモを編集"
+                    title="定型文として編集（本文・グループ・メモ）"
+                    aria-label="定型文として編集"
                     onClick={(e) => {
                       e.stopPropagation()
                       startEditing(item)
