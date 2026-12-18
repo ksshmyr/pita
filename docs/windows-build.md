@@ -38,12 +38,28 @@ npm run tauri dev
 
 ## アイコン
 
-`src-tauri/icons/` はリポジトリに含まれていない（バイナリのため）。
-元画像（1024x1024 程度の PNG）を用意して生成する。
+`src-tauri/icons/` 一式はバイナリのためリポジトリに含まれていない。
+原稿 `app-icon.svg` から生成する（CIでも同じ手順）。
 
 ```powershell
-npm run tauri icon path\to\icon.png
+npm run tauri icon app-icon.svg
 ```
+
+## GitHub Actions でのビルド検証
+
+`.github/workflows/windows-build.yml` が、main への push と PR ごとに
+windows-latest 上で次を実行する。
+
+1. Node 22 / Rust stable（MSVC）セットアップ、Cargo キャッシュ
+2. `npm ci`、`npm test`、`npm run lint`
+3. `npm run tauri icon app-icon.svg` でアイコン生成
+4. `npm run tauri build`
+5. 成果物（msi / nsis インストーラと `pita.exe`）を
+   artifact `pita-windows-<sha>` としてアップロード（30日保持）
+
+Actions タブの実行結果から artifact をダウンロードすれば、
+Windows実機に Rust 環境がなくてもインストーラを試せる。
+手動実行は Actions タブの「Windows build」→ Run workflow。
 
 ## 設計上の判断と未実装部分
 
@@ -79,6 +95,8 @@ Ditto/CopyQ は除外パターンを持つ。pita でも次に
 
 ### ビルド確認の状態
 
-開発VMに Rust ツールチェーンがないため、デスクトップ版のビルドは未検証。
-フロントエンド（npm test / build / lint）は通過済み。
-Windows実機で上記手順を実行し、エラーが出たらその出力を共有してほしい。
+開発VMに Rust ツールチェーンがないため、ローカルではデスクトップ版ビルド未検証。
+代わりに GitHub Actions（上記）が windows-latest で実ビルドして検証する。
+フロントエンド（npm test / build / lint）はローカルでも通過済み。
+ただし Ctrl 2回押しフックや自動貼り付けの実機挙動は CI では確認できないため、
+artifact のインストーラを Windows実機で試す確認が別途必要。

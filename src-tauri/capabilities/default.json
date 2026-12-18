@@ -13,6 +13,8 @@
     "core:window:allow-show",
     "core:window:allow-set-focus",
     "clipboard-manager:allow-read-image",
-    "clipboard-manager:allow-write-image"
+    "clipboard-manager:allow-write-image",
+    "updater:default",
+    "process:default"
   ]
 }
