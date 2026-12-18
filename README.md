@@ -63,3 +63,16 @@ npm test          # ユニットテスト
 npm run dev       # Web版（貼り付けで履歴追加）
 npm run tauri dev # デスクトップ版（要Rust）
 ```
+
+### E2Eテスト
+
+Web版UIをPlaywrightで自動操作して検証します（履歴追加、検索、キーボード操作、
+まとめ選択、並び替え、除外ルール、一時停止、ピン留め、FIFO、空状態）。
+Ctrl2回押し・自動貼り付け・クリップボード監視などWindows実機依存の部分は対象外です。
+
+```sh
+npx playwright install chromium  # 初回のみ
+npm run test:e2e
+```
+
+既存のChromiumを使う場合は `PITA_CHROMIUM=/path/to/chrome npm run test:e2e`。

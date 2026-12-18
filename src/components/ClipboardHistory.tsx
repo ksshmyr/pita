@@ -297,6 +297,9 @@ export default function ClipboardHistory() {
           })
         : copyText(item.text, 'コピーしました')
     void write.then(() => (autoPaste ? hideAndPaste() : hideWindow()))
+    // 使った項目は先頭へ移るので、カーソルも先頭へ追従させる。
+    // 残すと次にEnterしたとき別の項目をコピーしてしまう（E2Eで発見）。
+    setCursor(0)
     setItems((prev) =>
       item.kind === 'image' && item.imageDataUrl
         ? addImageToHistory(prev, {

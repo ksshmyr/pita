@@ -1,0 +1,158 @@
+import { expect, test, type Page } from '@playwright/test'
+
+/** Web版の履歴追加経路（貼り付け）を実イベントで再現する。 */
+async function paste(page: Page, text: string) {
+  await page.evaluate((value) => navigator.clipboard.writeText(value), text)
+  await page.locator('.history-search').click()
+  await page.keyboard.press('Control+V')
+}
+
+async function clipboardText(page: Page): Promise<string> {
+  return page.evaluate(() => navigator.clipboard.readText())
+}
+
+function itemTexts(page: Page) {
+  return page.locator('.history-item .item-text')
+}
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('/')
+  await page.evaluate(() => localStorage.clear())
+  await page.reload()
+  await expect(page.locator('.history-search')).toBeFocused()
+})
+
+test('空状態が表示される', async ({ page }) => {
+  await expect(page.locator('.empty-state')).toContainText('コピーすると、ここに溜まります。')
+  await expect(page.locator('.empty-state')).toContainText('Ctrl 2回押しで呼び出し')
+  await expect(page.locator('.search-count')).toHaveText('0件')
+})
+
+test('貼り付けで履歴に追加されリストに表示される', async ({ page }) => {
+  await paste(page, '明日の会議は10時からです')
+  await expect(itemTexts(page)).toHaveText(['明日の会議は10時からです'])
+  await expect(page.locator('.history-notice')).toHaveText('履歴に追加しました')
+  await paste(page, '二つ目のメモ')
+  await expect(itemTexts(page)).toHaveText(['二つ目のメモ', '明日の会議は10時からです'])
+  await expect(page.locator('.search-count')).toHaveText('2件')
+})
+
+test('タイプ即検索で絞り込み、0件状態とEscクリアが効く', async ({ page }) => {
+  await paste(page, 'りんごのメモ')
+  await paste(page, 'みかんのメモ')
+  await page.locator('.history-search').fill('りんご')
+  await expect(itemTexts(page)).toHaveText(['りんごのメモ'])
+  await page.locator('.history-search').fill('存在しない言葉')
+  await expect(page.locator('.empty-state')).toContainText('に当たるものはありません')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.history-search')).toHaveValue('')
+  await expect(itemTexts(page)).toHaveCount(2)
+})
+
+test('キーボード操作: ↑↓で選択しEnterでコピーできる', async ({ page }) => {
+  await paste(page, '一番目')
+  await paste(page, '二番目')
+  await paste(page, '三番目')
+  // 新しい順: 三番目, 二番目, 一番目。カーソルは先頭
+  await expect(page.locator('.history-item.cursor .item-text')).toHaveText('三番目')
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.history-item.cursor .item-text')).toHaveText('二番目')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown') // 端で止まる
+  await expect(page.locator('.history-item.cursor .item-text')).toHaveText('一番目')
+  await page.keyboard.press('ArrowUp')
+  await expect(page.locator('.history-item.cursor .item-text')).toHaveText('二番目')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => clipboardText(page)).toBe('二番目')
+})
+
+test('Ctrl+クリックとShift+クリックでまとめ選択し、まとめコピーできる', async ({ page }) => {
+  await paste(page, '甲')
+  await paste(page, '乙')
+  await paste(page, '丙')
+  await paste(page, '丁')
+  // 新しい順: 丁, 丙, 乙, 甲
+  const rows = page.locator('.history-item')
+  await rows.nth(3).click({ modifiers: ['Control'] }) // 甲
+  await rows.nth(1).click({ modifiers: ['Control'] }) // 丙（アンカー=1）
+  await expect(page.locator('.history-item.selected')).toHaveCount(2)
+  await rows.nth(2).click({ modifiers: ['Shift'] }) // 丙〜乙の範囲を追加
+  await expect(page.locator('.history-item.selected')).toHaveCount(3)
+  await page.locator('.history-join').click()
+  // まとめコピーはコピーした順（古い順）に連結される
+  await expect.poll(() => clipboardText(page)).toBe('甲\n乙\n丙')
+  await expect(page.locator('.history-item.selected')).toHaveCount(0)
+})
+
+test('並び替え切り替え: よく使う順になる', async ({ page }) => {
+  await paste(page, 'よく使う文')
+  await paste(page, 'たまに使う文')
+  // 「よく使う文」を2回使って使用回数を上げる
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.status-sort')).toHaveText('新しい順')
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.status-sort')).toHaveText('よく使う順')
+  await expect(itemTexts(page).first()).toHaveText('よく使う文')
+  await expect(page.locator('.history-item').first()).toContainText('×')
+})
+
+test('除外ルール: パスワードらしい文字列は記録されない', async ({ page }) => {
+  await paste(page, 'password=hunter2secret')
+  await expect(itemTexts(page)).toHaveCount(0)
+  await expect(page.locator('.history-notice')).toContainText('除外ルール')
+  await paste(page, '482910')
+  await expect(itemTexts(page)).toHaveCount(0)
+  await paste(page, '普通の文章は記録される')
+  await expect(itemTexts(page)).toHaveText(['普通の文章は記録される'])
+})
+
+test('一時停止トグル: 停止中は貼り付けても記録されない', async ({ page }) => {
+  await page.keyboard.press('Control+Shift+X')
+  await expect(page.locator('.status-watch')).toHaveText('監視停止中')
+  await paste(page, '停止中のメモ')
+  await expect(itemTexts(page)).toHaveCount(0)
+  await expect(page.locator('.history-notice')).toContainText('一時停止中')
+  await page.keyboard.press('Control+Shift+X')
+  await expect(page.locator('.status-watch')).not.toHaveText('監視停止中')
+  await paste(page, '再開後のメモ')
+  await expect(itemTexts(page)).toHaveText(['再開後のメモ'])
+})
+
+test('ピン留めして定型文ビューに表示される', async ({ page }) => {
+  await paste(page, 'お世話になっております')
+  await paste(page, '一時的なメモ')
+  await page.locator('.history-item').nth(1).locator('.pin-button').click()
+  await expect(page.locator('.history-notice')).toContainText('ピン留めしました')
+  // Tabで 新しい順 → よく使う順 → 定型文
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.status-sort')).toHaveText('定型文')
+  await expect(itemTexts(page)).toHaveText(['お世話になっております'])
+})
+
+test('FIFOキュー: コピーした順に1件ずつ貼れる', async ({ page }) => {
+  await paste(page, '最初に貼る')
+  await paste(page, '次に貼る')
+  await paste(page, '最後に貼る')
+  const rows = page.locator('.history-item')
+  await rows.nth(0).click({ modifiers: ['Control'] })
+  await rows.nth(1).click({ modifiers: ['Control'] })
+  await rows.nth(2).click({ modifiers: ['Control'] })
+  await page.locator('.history-fifo').click()
+  await expect(page.locator('.queue-bar')).toContainText('残り3件')
+  await expect(page.locator('.queue-bar')).toContainText('最初に貼る')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => clipboardText(page)).toBe('最初に貼る')
+  await expect(page.locator('.queue-bar')).toContainText('残り2件')
+  // 1件戻す
+  await page.keyboard.press('Control+Z')
+  await expect(page.locator('.queue-bar')).toContainText('残り3件')
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => clipboardText(page)).toBe('次に貼る')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => clipboardText(page)).toBe('最後に貼る')
+  await expect(page.locator('.queue-bar')).toHaveCount(0)
+})
