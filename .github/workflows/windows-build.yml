@@ -16,6 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: app
+        run: npm run build
+
       - name: Install Rust (stable, MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -23,32 +38,37 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
 
-      - name: Smoke test (--help)
-        run: .\target\release\pita.exe --help
+      - name: Build Tauri app (NSIS installer + portable exe)
+        working-directory: app
+        run: cargo tauri build --target x86_64-pc-windows-msvc
+        env:
+          # 署名なし。証明書がある場合はここに TAURI_SIGNING_* を追加する
+          CI: true
 
-      - name: Package zip
+      - name: Collect artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\pita.exe dist\
-          Copy-Item README.md dist\
-          Copy-Item LICENSE-MIT dist\
-          Copy-Item LICENSE-APACHE dist\
-          Compress-Archive -Path dist\* -DestinationPath pita-windows-x86_64.zip -Force
+          $rel = "app/src-tauri/target/x86_64-pc-windows-msvc/release"
+          Copy-Item "$rel/pita.exe" dist/pita-portable.exe
+          Copy-Item "$rel/bundle/nsis/*.exe" dist/ -ErrorAction SilentlyContinue
+          Get-ChildItem dist
 
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: pita-windows-x86_64
-          path: pita-windows-x86_64.zip
+          name: pita-windows
+          path: dist/*
 
-      - name: Attach to GitHub Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: pita-windows-x86_64.zip
+          files: dist/*
           generate_release_notes: true
