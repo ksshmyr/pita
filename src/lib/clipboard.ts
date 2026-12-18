@@ -1,3 +1,5 @@
+import { checkExcluded } from './exclude'
+
 /**
  * OSクリップボードとの橋渡し。
  * Tauri（デスクトップ版）では公式プラグインを使い、
@@ -39,7 +41,24 @@ export async function hideWindow(): Promise<void> {
   await getCurrentWindow().hide()
 }
 
-/** 監視で拾ったテキストを履歴に入れるべきか。自分のコピーの反響を除く。 */
-export function shouldRecord(lastSeen: string | null, text: string): boolean {
-  return text.trim().length > 0 && text !== lastSeen
+
+export interface RecordOptions {
+  /** 監視の一時停止中か */
+  paused?: boolean
+  /** ユーザー追加の除外パターン（正規表現、1件1パターン） */
+  userPatterns?: string[]
+}
+
+/**
+ * 監視で拾ったテキストを履歴に入れるべきか。
+ * 自分のコピーの反響、一時停止中、除外ルール該当を除く。
+ */
+export function shouldRecord(
+  lastSeen: string | null,
+  text: string,
+  options: RecordOptions = {},
+): boolean {
+  if (options.paused) return false
+  if (text.trim().length === 0 || text === lastSeen) return false
+  return !checkExcluded(text, options.userPatterns).excluded
 }

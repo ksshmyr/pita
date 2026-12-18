@@ -3,9 +3,17 @@ export interface HistoryItem {
   text: string
   copiedAt: number
   useCount: number
+  /** 定型文（ピン留め）: 削除免除＋上位固定 */
+  pinned?: boolean
+  /** 定型文のグループ名 */
+  group?: string
+  /** 定型文のメモ（検索対象） */
+  note?: string
 }
 
 export const MAX_HISTORY = 10000
+/** 一度に描画する上限。保存件数と表示件数を分離する（クリボー式）。 */
+export const DISPLAY_LIMIT = 50
 
 let counter = 0
 function nextId(now: number): string {
@@ -14,8 +22,20 @@ function nextId(now: number): string {
 }
 
 /**
+ * 上限で押し出す。ピン留め（定型文）は削除免除で、
+ * 上限はピン留めでない履歴に対してだけ効く。
+ */
+function trimToLimit(items: HistoryItem[]): HistoryItem[] {
+  const pinned = items.filter((item) => item.pinned)
+  const rest = items.filter((item) => !item.pinned).slice(0, MAX_HISTORY)
+  const kept = new Set([...pinned, ...rest].map((item) => item.id))
+  return items.filter((item) => kept.has(item.id))
+}
+
+/**
  * 履歴に1件追加する。同じテキストが既にあれば重複させず、
  * 先頭へ移動して使用回数を増やす（FIFOの気持ちよさを保つ）。
+ * ピン留め・グループ・メモは再コピーでも保持する。
  */
 export function addToHistory(
   items: HistoryItem[],
@@ -29,30 +49,83 @@ export function addToHistory(
   const head: HistoryItem = existing
     ? { ...existing, copiedAt: now, useCount: existing.useCount + 1 }
     : { id: nextId(now), text, copiedAt: now, useCount: 1 }
-  return [head, ...rest].slice(0, MAX_HISTORY)
+  return trimToLimit([head, ...rest])
 }
 
-/** インクリメンタル検索。大文字小文字を区別せず、空白区切りはAND条件。 */
+/**
+ * インクリメンタル検索。大文字小文字を区別せず、空白区切りはAND条件。
+ * 本文に加えて定型文のメモとグループ名も検索対象にする。
+ */
 export function searchHistory(items: HistoryItem[], query: string): HistoryItem[] {
   const keywords = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (keywords.length === 0) return items
   return items.filter((item) => {
-    const haystack = item.text.toLowerCase()
+    const haystack = [item.text, item.note ?? '', item.group ?? '']
+      .join('\n')
+      .toLowerCase()
     return keywords.every((keyword) => haystack.includes(keyword))
   })
 }
 
-export type SortMode = 'recent' | 'frequent'
+export type SortMode = 'recent' | 'frequent' | 'snippets'
+
+export const SORT_MODES: SortMode[] = ['recent', 'frequent', 'snippets']
+
+export const SORT_LABELS: Record<SortMode, string> = {
+  recent: '新しい順',
+  frequent: 'よく使う順',
+  snippets: '定型文',
+}
 
 /**
- * 並び替え。recent は履歴の並び（新しい順）のまま、
- * frequent は使用回数の多い順（同数なら新しい順）。
+ * 並び替え。recent は履歴の並び（新しい順）、
+ * frequent は使用回数の多い順（同数なら新しい順）、
+ * snippets は定型文だけをグループ順→新しい順。
+ * recent / frequent ではピン留めを上位に固定する。
  * 元の配列は変更しない。
  */
 export function sortHistory(items: HistoryItem[], mode: SortMode): HistoryItem[] {
-  if (mode === 'recent') return items
-  return [...items].sort(
-    (a, b) => b.useCount - a.useCount || b.copiedAt - a.copiedAt,
+  if (mode === 'snippets') {
+    return items
+      .filter((item) => item.pinned)
+      .sort(
+        (a, b) =>
+          (a.group ?? '').localeCompare(b.group ?? '', 'ja') ||
+          b.copiedAt - a.copiedAt,
+      )
+  }
+  const pinned = items.filter((item) => item.pinned)
+  const rest = items.filter((item) => !item.pinned)
+  if (mode === 'frequent') {
+    const byUse = (a: HistoryItem, b: HistoryItem) =>
+      b.useCount - a.useCount || b.copiedAt - a.copiedAt
+    return [...pinned.sort(byUse), ...rest.sort(byUse)]
+  }
+  return [...pinned, ...rest]
+}
+
+/** ピン留めの切り替え。外すときはグループ・メモも残す（再ピン留めで復活）。 */
+export function togglePin(items: HistoryItem[], id: string): HistoryItem[] {
+  return items.map((item) =>
+    item.id === id ? { ...item, pinned: !item.pinned } : item,
+  )
+}
+
+/** 定型文のグループとメモを設定する。空文字は未設定に戻す。 */
+export function setSnippetMeta(
+  items: HistoryItem[],
+  id: string,
+  meta: { group?: string; note?: string },
+): HistoryItem[] {
+  return items.map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          pinned: true,
+          group: meta.group?.trim() || undefined,
+          note: meta.note?.trim() || undefined,
+        }
+      : item,
   )
 }
 
@@ -73,4 +146,30 @@ export function joinForPaste(items: HistoryItem[], selectedIds: ReadonlySet<stri
     .reverse()
     .map((item) => item.text)
     .join('\n')
+}
+
+const QUICK_KEYS = '123456789abcdefghijklmnopqrstuvwxyz'
+
+/** 行の左端に出す1キー選択のキー。範囲外は空文字。 */
+export function quickKeyForIndex(index: number): string {
+  return QUICK_KEYS[index] ?? ''
+}
+
+/** 押されたキーに対応する行番号。なければ -1。 */
+export function indexForQuickKey(key: string): number {
+  return QUICK_KEYS.indexOf(key.toLowerCase())
+}
+
+/** 相対時刻の短い表示（行の右端メタ情報用）。 */
+export function formatRelativeTime(timestamp: number, now: number = Date.now()): string {
+  const diff = Math.max(0, now - timestamp)
+  const minutes = Math.floor(diff / 60000)
+  if (minutes < 1) return '今'
+  if (minutes < 60) return `${minutes}分前`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}時間前`
+  const days = Math.floor(hours / 24)
+  if (days < 30) return `${days}日前`
+  const date = new Date(timestamp)
+  return `${date.getMonth() + 1}/${date.getDate()}`
 }
