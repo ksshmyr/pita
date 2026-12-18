@@ -128,7 +128,8 @@ mod dpapi {
       std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
     };
     unsafe {
-      let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+      // windows 0.58 の Param は Option<T> ではなく T / Option<&T> を受ける
+      let _ = LocalFree(HLOCAL(out.pbData.cast()));
     }
     bytes
   }
@@ -327,7 +328,8 @@ mod double_ctrl {
         Ok(handle) => HINSTANCE(handle.0),
         Err(_) => return,
       };
-      if SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module), 0).is_err() {
+      // windows 0.58 の Param は Option<T> ではなく T / Option<&T> を受ける
+      if SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0).is_err() {
         return;
       }
       // 低レベルフックは設置スレッドのメッセージループで呼ばれる
