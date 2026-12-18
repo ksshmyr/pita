@@ -19,7 +19,7 @@ export interface HistoryItem {
 
 export const MAX_HISTORY = 10000
 /** 一度に描画する上限。保存件数と表示件数を分離する（クリボー式）。 */
-export const DISPLAY_LIMIT = 50
+export const DISPLAY_LIMIT = 25
 /** 画像は容量が大きいため保持件数を分ける */
 export const MAX_IMAGES = 20
 

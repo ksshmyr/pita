@@ -37,8 +37,16 @@ export async function writeClipboardText(text: string): Promise<void> {
  */
 export async function hideWindow(): Promise<void> {
   if (!isTauri()) return
-  const { getCurrentWindow } = await import('@tauri-apps/api/window')
-  await getCurrentWindow().hide()
+  // Rust側で前回位置を記録してから隠す（表示位置「前回位置」のため）
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('hide_window')
+}
+
+/** 表示位置モードをRust側へ伝える（次回表示から効く）。 */
+export async function setDisplayPosition(mode: string): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('set_display_position', { mode })
 }
 
 
