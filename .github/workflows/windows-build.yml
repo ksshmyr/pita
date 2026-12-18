@@ -21,54 +21,27 @@ jobs:
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: package-lock.json
 
-      - name: Install frontend dependencies
-        working-directory: app
+      - name: Install dependencies
         run: npm ci
 
-      - name: Build frontend
-        working-directory: app
-        run: npm run build
+      - name: Build (electron-builder)
+        run: npm run dist:win
 
-      - name: Install Rust (stable, MSVC)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/src-tauri -> target
-
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
-
-      - name: Build Tauri app (NSIS installer + portable exe)
-        working-directory: app
-        run: cargo tauri build --target x86_64-pc-windows-msvc
-        env:
-          # 署名なし。証明書がある場合はここに TAURI_SIGNING_* を追加する
-          CI: true
-
-      - name: Collect artifacts
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          $rel = "app/src-tauri/target/x86_64-pc-windows-msvc/release"
-          Copy-Item "$rel/pita.exe" dist/pita-portable.exe
-          Copy-Item "$rel/bundle/nsis/*.exe" dist/ -ErrorAction SilentlyContinue
-          Get-ChildItem dist
-
-      - name: Upload artifacts
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: pita-windows
-          path: dist/*
+          path: |
+            release/*.exe
+            release/*.zip
+          if-no-files-found: warn
 
-      - name: Attach to GitHub Release (tags only)
+      - name: Publish release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
-          generate_release_notes: true
+          files: |
+            release/*.exe
+            release/*.zip
