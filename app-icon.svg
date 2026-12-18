@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- pita アイコン原稿。CIとローカルで `npm run tauri icon app-icon.svg` により
+       src-tauri/icons/ 一式を生成する（バイナリをリポジトリに置かないため）。 -->
+  <rect x="112" y="112" width="800" height="800" rx="176" fill="#1f2430"/>
+  <rect x="312" y="232" width="400" height="560" rx="48" fill="#f4f6fb"/>
+  <rect x="432" y="176" width="160" height="112" rx="40" fill="#e8590c"/>
+  <rect x="392" y="400" width="240" height="36" rx="18" fill="#1f2430"/>
+  <rect x="392" y="496" width="240" height="36" rx="18" fill="#868e9c"/>
+  <rect x="392" y="592" width="160" height="36" rx="18" fill="#868e9c"/>
+</svg>
