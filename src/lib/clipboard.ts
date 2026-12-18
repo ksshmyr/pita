@@ -62,3 +62,72 @@ export function shouldRecord(
   if (text.trim().length === 0 || text === lastSeen) return false
   return !checkExcluded(text, options.userPatterns).excluded
 }
+
+export interface ClipboardImage {
+  dataUrl: string
+  width: number
+  height: number
+}
+
+/** RGBAバッファをPNG data URLにする（保存とサムネイル表示用）。 */
+function rgbaToPngDataUrl(rgba: Uint8Array, width: number, height: number): string {
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('canvas 2d context unavailable')
+  context.putImageData(
+    new ImageData(new Uint8ClampedArray(rgba), width, height),
+    0,
+    0,
+  )
+  return canvas.toDataURL('image/png')
+}
+
+/** OSクリップボードの画像を読む。画像でなければ例外。Tauri版のみ。 */
+export async function readClipboardImage(): Promise<ClipboardImage> {
+  const { readImage } = await import('@tauri-apps/plugin-clipboard-manager')
+  const image = await readImage()
+  const size = await image.size()
+  const rgba = await image.rgba()
+  return {
+    dataUrl: rgbaToPngDataUrl(rgba, size.width, size.height),
+    width: size.width,
+    height: size.height,
+  }
+}
+
+/** PNG data URLの画像をOSクリップボードへ書く。Tauri版のみ。 */
+export async function writeClipboardImage(dataUrl: string): Promise<void> {
+  const element = new Image()
+  await new Promise<void>((resolve, reject) => {
+    element.onload = () => resolve()
+    element.onerror = () => reject(new Error('image decode failed'))
+    element.src = dataUrl
+  })
+  const canvas = document.createElement('canvas')
+  canvas.width = element.naturalWidth
+  canvas.height = element.naturalHeight
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('canvas 2d context unavailable')
+  context.drawImage(element, 0, 0)
+  const { data } = context.getImageData(0, 0, canvas.width, canvas.height)
+  const { Image: TauriImage } = await import('@tauri-apps/api/image')
+  const { writeImage } = await import('@tauri-apps/plugin-clipboard-manager')
+  const image = await TauriImage.new(
+    new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    canvas.width,
+    canvas.height,
+  )
+  await writeImage(image)
+}
+
+/**
+ * ウィンドウを隠して、貼り付け先へ Ctrl+V を送る（自動貼り付け、既定ON）。
+ * Alt併用の選択では呼ばず、コピーのみで戻る（クリボー式の逆転）。
+ */
+export async function hideAndPaste(): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('hide_and_paste')
+}

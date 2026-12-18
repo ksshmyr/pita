@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  addImageToHistory,
   addToHistory,
   formatRelativeTime,
   indexForQuickKey,
@@ -189,5 +190,24 @@ describe('shouldRecord: 一時停止と除外', () => {
     expect(shouldRecord(null, 'password=hunter2secret')).toBe(false)
     expect(shouldRecord(null, '社外秘メモ', { userPatterns: ['^社外秘'] })).toBe(false)
     expect(shouldRecord(null, '普通のメモ', { userPatterns: ['^社外秘'] })).toBe(true)
+  })
+})
+
+describe('画像履歴', () => {
+  const img = { dataUrl: 'data:image/png;base64,AAA', width: 800, height: 600 }
+
+  it('画像が先頭に入り、同じ画像は重複しない', () => {
+    const once = addImageToHistory([item('1', 'text')], img, 100)
+    expect(once[0]).toMatchObject({ kind: 'image', imageWidth: 800 })
+    const twice = addImageToHistory(once, img, 200)
+    expect(twice).toHaveLength(2)
+    expect(twice[0].useCount).toBe(2)
+  })
+
+  it('画像は「画像」で検索でき、まとめ貼りからは除かれる', () => {
+    const items = addImageToHistory([item('1', 'hello')], img, 100)
+    expect(searchHistory(items, '画像')).toHaveLength(1)
+    const ids = new Set(items.map((i) => i.id))
+    expect(joinForPaste(items, ids)).toBe('hello')
   })
 })

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  addImageToHistory,
   addToHistory,
   DISPLAY_LIMIT,
   formatRelativeTime,
@@ -17,10 +18,13 @@ import {
   type SortMode,
 } from '../lib/history'
 import {
+  hideAndPaste,
   hideWindow,
   isTauri,
+  readClipboardImage,
   readClipboardText,
   shouldRecord,
+  writeClipboardImage,
   writeClipboardText,
 } from '../lib/clipboard'
 import { checkExcluded, invalidPatterns } from '../lib/exclude'
@@ -74,6 +78,8 @@ export default function ClipboardHistory() {
   const listRef = useRef<HTMLUListElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const lastSeenRef = useRef<string | null>(null)
+  const lastSeenImageRef = useRef<string | null>(null)
+  const anchorRef = useRef<number | null>(null)
   const noticeTimer = useRef<number | undefined>(undefined)
 
   const userPatterns = useMemo(
@@ -122,17 +128,28 @@ export default function ClipboardHistory() {
     if (!isTauri()) return
     const timer = window.setInterval(() => {
       readClipboardText()
-        .then((text) => {
-          if (shouldRecord(lastSeenRef.current, text, recordOptionsRef.current)) {
-            lastSeenRef.current = text
-            setItems((prev) => addToHistory(prev, text))
-          } else if (text.trim()) {
-            // 除外・一時停止で拾わなかったものも既読にして再判定を避ける
-            lastSeenRef.current = text
+        .then(async (text) => {
+          if (text.trim()) {
+            lastSeenImageRef.current = null
+            if (shouldRecord(lastSeenRef.current, text, recordOptionsRef.current)) {
+              lastSeenRef.current = text
+              setItems((prev) => addToHistory(prev, text))
+            } else {
+              // 除外・一時停止で拾わなかったものも既読にして再判定を避ける
+              lastSeenRef.current = text
+            }
+            return
+          }
+          // テキストがなければ画像を試す（一時停止中は記録しない）
+          if (recordOptionsRef.current.paused) return
+          const image = await readClipboardImage()
+          if (image.dataUrl !== lastSeenImageRef.current) {
+            lastSeenImageRef.current = image.dataUrl
+            setItems((prev) => addImageToHistory(prev, image))
           }
         })
         .catch(() => {
-          // 画像などテキストでない内容は読めないことがある。無視する。
+          // テキストでも画像でもない内容は読めないことがある。無視する。
         })
     }, 500)
     return () => window.clearInterval(timer)
@@ -156,10 +173,26 @@ export default function ClipboardHistory() {
     flash(message)
   }
 
-  // 選択したらコピーして隠れ、貼り付け先に戻る（Tauri版）。
-  const copyAndHide = (item: HistoryItem) => {
-    void copyText(item.text, 'コピーしました').then(() => hideWindow())
-    setItems((prev) => addToHistory(prev, item.text))
+  // 選択したらコピーして隠れ、自動で貼り付ける（既定ON）。
+  // Alt併用ではコピーのみで戻る（クリボー式の逆転）。
+  const copyAndHide = (item: HistoryItem, autoPaste = true) => {
+    const write =
+      item.kind === 'image' && item.imageDataUrl
+        ? writeClipboardImage(item.imageDataUrl).then(() => {
+            lastSeenImageRef.current = item.imageDataUrl ?? null
+            flash('コピーしました')
+          })
+        : copyText(item.text, 'コピーしました')
+    void write.then(() => (autoPaste ? hideAndPaste() : hideWindow()))
+    setItems((prev) =>
+      item.kind === 'image' && item.imageDataUrl
+        ? addImageToHistory(prev, {
+            dataUrl: item.imageDataUrl,
+            width: item.imageWidth ?? 0,
+            height: item.imageHeight ?? 0,
+          })
+        : addToHistory(prev, item.text),
+    )
   }
 
   const handlePaste = (event: React.ClipboardEvent) => {
@@ -187,12 +220,27 @@ export default function ClipboardHistory() {
     })
   }
 
-  const handleItemClick = (event: React.MouseEvent, item: HistoryItem) => {
+  const handleItemClick = (
+    event: React.MouseEvent,
+    item: HistoryItem,
+    index: number,
+  ) => {
+    if (event.shiftKey && anchorRef.current !== null) {
+      // Shift+クリックで範囲選択（まとめ貼りの強化）
+      const [from, to] = [anchorRef.current, index].sort((a, b) => a - b)
+      setSelected((prev) => {
+        const next = new Set(prev)
+        visible.slice(from, to + 1).forEach((i) => next.add(i.id))
+        return next
+      })
+      return
+    }
     if (event.ctrlKey || event.metaKey) {
+      anchorRef.current = index
       toggleSelected(item)
       return
     }
-    copyAndHide(item)
+    copyAndHide(item, !event.altKey)
   }
 
   const startEditing = (item: HistoryItem) => {
@@ -232,6 +280,12 @@ export default function ClipboardHistory() {
         event.preventDefault()
         setItems((prev) => togglePin(prev, item.id))
         flash(item.pinned ? 'ピン留めを外しました' : '定型文にピン留めしました')
+      }
+    } else if (event.altKey && event.key === 'Enter' && !inEditor) {
+      const item = visible[cursor]
+      if (item) {
+        event.preventDefault()
+        copyAndHide(item, false)
       }
     } else if (event.altKey && !inEditor) {
       const index = indexForQuickKey(event.key)
@@ -375,9 +429,9 @@ export default function ClipboardHistory() {
                 ]
                   .filter(Boolean)
                   .join(' ')}
-                onClick={(e) => handleItemClick(e, item)}
+                onClick={(e) => handleItemClick(e, item, index)}
                 onMouseEnter={() => setCursor(index)}
-                title={item.text}
+                title={item.kind === 'image' ? '画像' : item.text}
                 role="button"
                 tabIndex={-1}
               >
@@ -385,7 +439,16 @@ export default function ClipboardHistory() {
                   {quickKeyForIndex(index)}
                 </span>
                 <span className="item-main">
-                  <span className="item-text">{item.text.split('\n')[0]}</span>
+                  {item.kind === 'image' && item.imageDataUrl ? (
+                    <span className="item-image">
+                      <img src={item.imageDataUrl} alt="履歴の画像" />
+                      <span>
+                        画像 {item.imageWidth}×{item.imageHeight}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="item-text">{item.text.split('\n')[0]}</span>
+                  )}
                   {(item.note || (item.group && sortMode !== 'snippets')) && (
                     <span className="item-note">
                       {[item.group, item.note].filter(Boolean).join(' · ')}
@@ -450,7 +513,15 @@ export default function ClipboardHistory() {
           type="button"
           className="history-join"
           onClick={() => {
-            void copyText(joinForPaste(items, selected), `${selected.size}件をまとめてコピーしました`)
+            const textCount = items.filter(
+              (i) => selected.has(i.id) && i.kind !== 'image',
+            ).length
+            void copyText(
+              joinForPaste(items, selected),
+              textCount < selected.size
+                ? `テキスト${textCount}件をまとめてコピーしました（画像は除く）`
+                : `${selected.size}件をまとめてコピーしました`,
+            )
             setSelected(new Set())
           }}
         >
@@ -474,7 +545,7 @@ export default function ClipboardHistory() {
           <span className="status-more">上位{visible.length}件を表示</span>
         )}
         <span className="status-hints">
-          ↑↓ 選択 · Enter コピー · Alt+キー 即選択 · Ctrl+P ピン · Tab 切替
+          ↑↓ 選択 · Enter 貼り付け · Alt+Enter コピーのみ · Ctrl/Shift+クリック まとめ選択 · Tab 切替
         </span>
         <button
           type="button"

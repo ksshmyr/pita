@@ -1,6 +1,12 @@
 export interface HistoryItem {
   id: string
+  /** テキスト項目の本文。画像項目では空文字 */
   text: string
+  kind?: 'text' | 'image'
+  /** 画像項目のPNG data URL */
+  imageDataUrl?: string
+  imageWidth?: number
+  imageHeight?: number
   copiedAt: number
   useCount: number
   /** 定型文（ピン留め）: 削除免除＋上位固定 */
@@ -14,6 +20,8 @@ export interface HistoryItem {
 export const MAX_HISTORY = 10000
 /** 一度に描画する上限。保存件数と表示件数を分離する（クリボー式）。 */
 export const DISPLAY_LIMIT = 50
+/** 画像は容量が大きいため保持件数を分ける */
+export const MAX_IMAGES = 20
 
 let counter = 0
 function nextId(now: number): string {
@@ -28,8 +36,36 @@ function nextId(now: number): string {
 function trimToLimit(items: HistoryItem[]): HistoryItem[] {
   const pinned = items.filter((item) => item.pinned)
   const rest = items.filter((item) => !item.pinned).slice(0, MAX_HISTORY)
+  const images = items.filter((item) => item.kind === 'image' && !item.pinned)
+  const excessImages = new Set(images.slice(MAX_IMAGES).map((item) => item.id))
   const kept = new Set([...pinned, ...rest].map((item) => item.id))
-  return items.filter((item) => kept.has(item.id))
+  return items.filter((item) => kept.has(item.id) && !excessImages.has(item.id))
+}
+
+/** 画像を履歴に追加する。同じ画像は重複させず先頭へ移動する。 */
+export function addImageToHistory(
+  items: HistoryItem[],
+  image: { dataUrl: string; width: number; height: number },
+  now: number = Date.now(),
+): HistoryItem[] {
+  if (!image.dataUrl) return items
+  const existing = items.find(
+    (item) => item.kind === 'image' && item.imageDataUrl === image.dataUrl,
+  )
+  const rest = items.filter((item) => item.id !== existing?.id)
+  const head: HistoryItem = existing
+    ? { ...existing, copiedAt: now, useCount: existing.useCount + 1 }
+    : {
+        id: nextId(now),
+        text: '',
+        kind: 'image',
+        imageDataUrl: image.dataUrl,
+        imageWidth: image.width,
+        imageHeight: image.height,
+        copiedAt: now,
+        useCount: 1,
+      }
+  return trimToLimit([head, ...rest])
 }
 
 /**
@@ -60,7 +96,12 @@ export function searchHistory(items: HistoryItem[], query: string): HistoryItem[
   const keywords = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (keywords.length === 0) return items
   return items.filter((item) => {
-    const haystack = [item.text, item.note ?? '', item.group ?? '']
+    const haystack = [
+      item.text,
+      item.kind === 'image' ? '画像 image' : '',
+      item.note ?? '',
+      item.group ?? '',
+    ]
       .join('\n')
       .toLowerCase()
     return keywords.every((keyword) => haystack.includes(keyword))
@@ -142,7 +183,7 @@ export function moveSelection(current: number, delta: number, length: number): n
  */
 export function joinForPaste(items: HistoryItem[], selectedIds: ReadonlySet<string>): string {
   return items
-    .filter((item) => selectedIds.has(item.id))
+    .filter((item) => selectedIds.has(item.id) && item.kind !== 'image')
     .reverse()
     .map((item) => item.text)
     .join('\n')

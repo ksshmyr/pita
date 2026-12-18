@@ -376,3 +376,18 @@
   pointer-events: none;
   white-space: nowrap;
 }
+.item-image {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--pita-muted);
+  font-size: 12.5px;
+}
+.item-image img {
+  height: 36px;
+  max-width: 96px;
+  object-fit: contain;
+  border: 1px solid var(--pita-border);
+  border-radius: 4px;
+  background: var(--pita-surface);
+}
