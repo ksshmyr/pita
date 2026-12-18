@@ -8,6 +8,13 @@ import {
   type HistoryItem,
   type SortMode,
 } from '../lib/history'
+import {
+  hideWindow,
+  isTauri,
+  readClipboardText,
+  shouldRecord,
+  writeClipboardText,
+} from '../lib/clipboard'
 import './ClipboardHistory.css'
 
 const STORAGE_KEY = 'pita-history'
@@ -40,6 +47,7 @@ export default function ClipboardHistory() {
   )
   const [cursor, setCursor] = useState(0)
   const listRef = useRef<HTMLUListElement>(null)
+  const lastSeenRef = useRef<string | null>(null)
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(items))
@@ -54,6 +62,26 @@ export default function ClipboardHistory() {
     localStorage.setItem(SORT_KEY, sortMode)
   }, [sortMode])
 
+  // OSクリップボード自動監視（Tauri版のみ）。公式プラグインに変更イベントが
+  // ないため 500ms ポーリング。重複は addToHistory が吸収し、自分のコピーは
+  // lastSeenRef で反響を除く。Web版は権限上監視できないので貼り付け追加のみ。
+  useEffect(() => {
+    if (!isTauri()) return
+    const timer = window.setInterval(() => {
+      readClipboardText()
+        .then((text) => {
+          if (shouldRecord(lastSeenRef.current, text)) {
+            lastSeenRef.current = text
+            setItems((prev) => addToHistory(prev, text))
+          }
+        })
+        .catch(() => {
+          // 画像などテキストでない内容は読めないことがある。無視する。
+        })
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [])
+
   useEffect(() => {
     listRef.current
       ?.querySelector('.history-item.cursor')
@@ -66,8 +94,15 @@ export default function ClipboardHistory() {
   }
 
   const copyText = async (text: string, message: string) => {
-    await navigator.clipboard.writeText(text)
+    lastSeenRef.current = text
+    await writeClipboardText(text)
     flash(message)
+  }
+
+  // 選択したらコピーして隠れ、貼り付け先に戻る（Tauri版）。
+  const copyAndHide = (item: HistoryItem) => {
+    void copyText(item.text, 'コピーしました').then(() => hideWindow())
+    setItems((prev) => addToHistory(prev, item.text))
   }
 
   const handlePaste = (event: React.ClipboardEvent) => {
@@ -89,8 +124,7 @@ export default function ClipboardHistory() {
       })
       return
     }
-    void copyText(item.text, 'コピーしました')
-    setItems((prev) => addToHistory(prev, item.text))
+    copyAndHide(item)
   }
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
@@ -103,12 +137,15 @@ export default function ClipboardHistory() {
       const item = visible[cursor]
       if (item) {
         event.preventDefault()
-        void copyText(item.text, 'コピーしました')
-        setItems((prev) => addToHistory(prev, item.text))
+        copyAndHide(item)
       }
     } else if (event.key === 'Escape') {
-      setQuery('')
-      setSelected(new Set())
+      if (query || selected.size > 0) {
+        setQuery('')
+        setSelected(new Set())
+      } else {
+        void hideWindow()
+      }
     }
   }
 
@@ -116,7 +153,7 @@ export default function ClipboardHistory() {
     <section className="clipboard-history" onPaste={handlePaste} onKeyDown={handleKeyDown}>
       <h2>pita クリップボード履歴</h2>
       <p>
-        ここに貼り付け（Ctrl+V）すると履歴に溜まります。クリックかEnterでコピー、
+        コピーしたものは自動で履歴に溜まります（Web版はここに貼り付け）。クリックかEnterでコピーして戻り、
         ↑↓で選択、Escで検索クリア、Ctrl+クリックで複数選択してまとめコピーできます。
       </p>
       <input

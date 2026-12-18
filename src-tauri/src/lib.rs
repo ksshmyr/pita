@@ -5,6 +5,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 pub fn run() {
   tauri::Builder::default()
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+    .plugin(tauri_plugin_clipboard_manager::init())
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -15,7 +16,10 @@ pub fn run() {
       }
 
       // クイック呼び出し: Ctrl+Shift+V で履歴ウィンドウの表示/非表示を切り替える。
-      // Clibor の Ctrl 2回押しは将来、キーイベント監視で置き換える想定。
+      // Clibor の Ctrl 2回押しは、修飾キー単体の連続押しを拾う低レベルフックが
+      // 必要で、グローバルショートカットAPIでは登録できない。誤爆防止の検証が
+      // できるまで Ctrl+Shift+V を代替とする（docs/windows-build.md 参照）。
+      // 選択後はフロント側がウィンドウを隠し、貼り付け先へフォーカスが戻る。
       let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
       let handle = app.handle().clone();
       app.global_shortcut().on_shortcut(shortcut, move |_app, _shortcut, event| {

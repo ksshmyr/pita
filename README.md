@@ -1,73 +1,27 @@
-# React + TypeScript + Vite
+# pita
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+思考を止めないコピペのための、デスクトップ用クリップボード履歴ツール。
+Cliborの速さ × Dittoの記憶 × まとめ貼り。
 
-Currently, two official plugins are available:
+## 機能
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- コピーしたテキストを自動で履歴に記録（最大10,000件）
+- Ctrl+Shift+V で呼び出し、↑↓で選択、Enterでコピーして貼り付け先に戻る
+- タイプ検索（空白区切りAND）、Escでクリア
+- Ctrl+クリック複数選択のまとめコピー（コピーした順に連結）
+- 新しい順 / よく使う順 の切り替え
 
-## React Compiler
+## 使い方・ビルド
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- Windowsでビルドして使う手順: [docs/windows-build.md](docs/windows-build.md)
+- Tauriセットアップ: [docs/tauri-setup.md](docs/tauri-setup.md)
+- クリボー・Ditto・CopyQとの比較と方針: [docs/comparison.md](docs/comparison.md)
 
-## Expanding the ESLint configuration
+## 開発
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
-
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```sh
+npm install
+npm test          # ユニットテスト
+npm run dev       # Web版（貼り付けで履歴追加）
+npm run tauri dev # デスクトップ版（要Rust）
 ```

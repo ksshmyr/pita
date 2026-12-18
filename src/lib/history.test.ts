@@ -100,3 +100,13 @@ describe('moveSelection', () => {
     expect(moveSelection(0, 1, 0)).toBe(-1)
   })
 })
+
+describe('shouldRecord', () => {
+  it('新しいテキストだけ記録する', async () => {
+    const { shouldRecord } = await import('./clipboard')
+    expect(shouldRecord(null, 'abc')).toBe(true)
+    expect(shouldRecord('abc', 'abc')).toBe(false)
+    expect(shouldRecord('abc', '  ')).toBe(false)
+    expect(shouldRecord('abc', 'def')).toBe(true)
+  })
+})
