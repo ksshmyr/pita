@@ -1,0 +1,45 @@
+.update-banner {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 16px);
+  padding: 6px 8px 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  background: var(--surface, Canvas);
+  color: var(--text, CanvasText);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.update-banner-action {
+  border: none;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: #e8590c;
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.update-banner-action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.update-banner-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  opacity: 0.7;
+}

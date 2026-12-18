@@ -1,14 +1,207 @@
-use tauri::Manager;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use tauri::{Manager, PhysicalPosition};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+/// 表示位置モード（Dittoの3択）。フロントの設定から set_display_position で届く。
+/// 0 = カーソル近く（既定）, 1 = 画面中央, 2 = 前回位置
+static DISPLAY_MODE: AtomicU8 = AtomicU8::new(0);
+static LAST_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+fn remember_position(window: &tauri::WebviewWindow) {
+  if let Ok(pos) = window.outer_position() {
+    if let Ok(mut last) = LAST_POSITION.lock() {
+      *last = Some((pos.x, pos.y));
+    }
+  }
+}
+
+/// 作業領域（タスクバーを除く）からはみ出さないよう寄せる。
+/// フロント側 src/lib/position.ts の clampToWorkArea と同じ計算。
+fn clamp_to_work_area(
+  pos: (i32, i32),
+  size: (u32, u32),
+  area_pos: (i32, i32),
+  area_size: (u32, u32),
+) -> (i32, i32) {
+  let max_x = area_pos.0 + (area_size.0.saturating_sub(size.0)) as i32;
+  let max_y = area_pos.1 + (area_size.1.saturating_sub(size.1)) as i32;
+  (
+    pos.0.clamp(area_pos.0, max_x.max(area_pos.0)),
+    pos.1.clamp(area_pos.1, max_y.max(area_pos.1)),
+  )
+}
+
+fn position_for_show(window: &tauri::WebviewWindow) {
+  match DISPLAY_MODE.load(Ordering::SeqCst) {
+    // 画面中央
+    1 => {
+      let _ = window.center();
+    }
+    // 前回位置（なければ中央）
+    2 => {
+      let last = LAST_POSITION.lock().ok().and_then(|guard| *guard);
+      match last {
+        Some((x, y)) => {
+          let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+        None => {
+          let _ = window.center();
+        }
+      }
+    }
+    // カーソル近く（既定）。キャレット位置の取得は未検証のためカーソルで代替。
+    _ => {
+      if let Ok(cursor) = window.cursor_position() {
+        let monitor = window
+          .monitor_from_point(cursor.x, cursor.y)
+          .ok()
+          .flatten()
+          .or_else(|| window.primary_monitor().ok().flatten());
+        if let (Some(monitor), Ok(size)) = (monitor, window.outer_size()) {
+          let area = monitor.work_area();
+          let (x, y) = clamp_to_work_area(
+            (cursor.x as i32 + 12, cursor.y as i32 + 12),
+            (size.width, size.height),
+            (area.position.x, area.position.y),
+            (area.size.width, area.size.height),
+          );
+          let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+      }
+    }
+  }
+}
 
 fn toggle_main_window(app: &tauri::AppHandle) {
   if let Some(window) = app.get_webview_window("main") {
     if window.is_visible().unwrap_or(false) {
+      remember_position(&window);
       let _ = window.hide();
     } else {
+      position_for_show(&window);
       let _ = window.show();
       let _ = window.set_focus();
     }
+  }
+}
+
+#[tauri::command]
+fn set_display_position(mode: String) {
+  let value = match mode.as_str() {
+    "center" => 1,
+    "previous" => 2,
+    _ => 0,
+  };
+  DISPLAY_MODE.store(value, Ordering::SeqCst);
+}
+
+/// 前回位置を記録してから隠す（フロントの hideWindow から呼ばれる）。
+#[tauri::command]
+fn hide_window(window: tauri::WebviewWindow) {
+  remember_position(&window);
+  let _ = window.hide();
+}
+
+/// 履歴の保存時暗号化（Windows DPAPI、現在のユーザーに紐づく）。
+/// パスワード入力は不要で、持ち出しても他ユーザー・他PCでは読めない。
+#[cfg(target_os = "windows")]
+mod dpapi {
+  use windows::core::PCWSTR;
+  use windows::Win32::Foundation::{LocalFree, HLOCAL};
+  use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+  };
+
+  /// この用途に紐づける追加エントロピー（秘密ではない）
+  const ENTROPY: &[u8] = b"pita-history-v1";
+
+  fn blob_of(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB {
+      cbData: bytes.len() as u32,
+      pbData: bytes.as_ptr() as *mut u8,
+    }
+  }
+
+  fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    let bytes = unsafe {
+      std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
+    };
+    unsafe {
+      let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+    }
+    bytes
+  }
+
+  pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let input = blob_of(plaintext);
+    let entropy = blob_of(ENTROPY);
+    let mut out = CRYPT_INTEGER_BLOB {
+      cbData: 0,
+      pbData: std::ptr::null_mut(),
+    };
+    unsafe {
+      CryptProtectData(
+        &input,
+        PCWSTR::null(),
+        Some(&entropy),
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        &mut out,
+      )
+      .map_err(|e| e.to_string())?;
+    }
+    Ok(take(out))
+  }
+
+  pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    let input = blob_of(data);
+    let entropy = blob_of(ENTROPY);
+    let mut out = CRYPT_INTEGER_BLOB {
+      cbData: 0,
+      pbData: std::ptr::null_mut(),
+    };
+    unsafe {
+      CryptUnprotectData(
+        &input,
+        None,
+        Some(&entropy),
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        &mut out,
+      )
+      .map_err(|e| e.to_string())?;
+    }
+    Ok(take(out))
+  }
+}
+
+#[tauri::command]
+fn encrypt_history(plaintext: String) -> Result<Vec<u8>, String> {
+  #[cfg(target_os = "windows")]
+  {
+    dpapi::protect(plaintext.as_bytes())
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = plaintext;
+    Err("DPAPI is only available on Windows".to_string())
+  }
+}
+
+#[tauri::command]
+fn decrypt_history(data: Vec<u8>) -> Result<String, String> {
+  #[cfg(target_os = "windows")]
+  {
+    let bytes = dpapi::unprotect(&data)?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = data;
+    Err("DPAPI is only available on Windows".to_string())
   }
 }
 
@@ -16,6 +209,7 @@ fn toggle_main_window(app: &tauri::AppHandle) {
 /// フロント側がコピーを終えてから呼ぶ。Alt併用の選択では呼ばれない。
 #[tauri::command]
 fn hide_and_paste(window: tauri::WebviewWindow) {
+  remember_position(&window);
   let _ = window.hide();
   #[cfg(target_os = "windows")]
   std::thread::spawn(|| {
@@ -151,7 +345,18 @@ pub fn run() {
   tauri::Builder::default()
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
     .plugin(tauri_plugin_clipboard_manager::init())
-    .invoke_handler(tauri::generate_handler![hide_and_paste])
+    // アップデート検知・自動更新（docs/updater.md）。
+    // 公開鍵未設定の間はフロント側が GitHub Releases API の検知に
+    // フォールバックする。
+    .plugin(tauri_plugin_updater::Builder::new().build())
+    .plugin(tauri_plugin_process::init())
+    .invoke_handler(tauri::generate_handler![
+      hide_and_paste,
+      hide_window,
+      set_display_position,
+      encrypt_history,
+      decrypt_history
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
