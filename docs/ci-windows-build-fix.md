@@ -1,23 +1,29 @@
-# Windows build CI 修正案（2026-12-18）
+# Windows build CI 修正案（2026-12-18、訂正版）
 
-## 何が起きたか
+## 何が間違っていたか
 
-実行#1（https://github.com/ksshmyr/pita/actions/runs/50250448405）と実行#2（https://github.com/ksshmyr/pita/actions/runs/50250509694）は、どちらも25〜28秒で失敗しました。
+- 実行#1・#2: 置かれたワークフローがルートで `cargo build --release --locked` を実行する別内容で、pitaの構成と合っていなかった。
+- 実行#4: 「Setup Node.js」ステップで失敗。原因は `cache-dependency-path: app/package-lock.json` のパスが解決できないこと。pitaは `app/` 配下ではなく、リポジトリルートに `package.json` / `package-lock.json` がある構成。`app/` 前提のパスはすべて誤り。
 
-原因は、GitHub上に置かれた `.github/workflows/windows-build.yml` の中身が、pitaの構成と合っていないことです。現在のワークフローはリポジトリのルートで `cargo build --release --locked` を実行しますが、pitaはTauriアプリで、Rustコードは `src-tauri/` にあり、ルートに `Cargo.toml` も `Cargo.lock` もありません。さらにフロントエンド（React/Vite）のビルドも行われていないため、この形では成功しません。パッケージ手順が参照する `LICENSE-MIT` / `LICENSE-APACHE` もリポジトリにありません。
+## pitaの実際の構成（2026-12-18確認）
+
+- `package.json` / `package-lock.json`: リポジトリルート
+- Rustコード: `src-tauri/`（`Cargo.toml`、`tauri.conf.json`、`src/`）
+- アイコン原稿: ルートの `app-icon.svg`。生成は `npm run tauri icon app-icon.svg`
+- ビルド: ルートで `npm run tauri build`（beforeBuildCommandでフロントエンドもビルドされる）
+- 成果物: `src-tauri/target/release/pita.exe` と `src-tauri/target/release/bundle/` 配下の msi / nsis
 
 ## 修正方法
 
-MuseのGitHub Appには workflows 権限がなく、ワークフローファイルのpushは403で拒否されます（2026-12-18に再確認済み）。そのため、リポジトリ所有者がGitHubのWeb画面で `.github/workflows/windows-build.yml` を開き、内容を下記の全文に置き換えてコミットしてください。コミットするとpushトリガーでWindows buildが自動で走ります。
-
-下記は、Node.js 22のセットアップ、`npm ci`、テスト、lint、アイコン生成、`npm run tauri build`（msi/nsisインストーラ＋exe）、ポータブルzip作成、artifactアップロード、`v*`タグ時のReleases掲載までを含む正しいワークフローです。
+MuseのGitHub Appには workflows 権限がなく、ワークフローファイルのpushは403で拒否されます。そのため、リポジトリ所有者がGitHubのWeb画面で `.github/workflows/windows-build.yml` を開き、内容を下記の全文に置き換えてコミットしてください。**`app/` を付け足したり、パスを書き換えたりしないこと。** コミットするとpushトリガーでWindows buildが自動で走ります。
 
 ```yaml
 name: Windows build
 
-# pita は Windows 専用。開発VMに Rust がなくデスクトップ版が未検証のため、
-# push / PR ごとに windows-latest で実ビルドして検証する。
-# 成果物（インストーラと exe）は artifact としてダウンロードできる。
+# pita はリポジトリルートに package.json / package-lock.json がある構成。
+# app/ 配下ではない。working-directory や cache-dependency-path に
+# app/ を付けると失敗する（実行#4の失敗原因）。
+# Rustコードは src-tauri/ にある。
 
 on:
   push:
@@ -46,6 +52,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Setup Rust (stable, MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -66,8 +73,7 @@ jobs:
       - name: Frontend lint
         run: npm run lint
 
-      # アイコン一式（src-tauri/icons/）はバイナリのためリポジトリに置かず、
-      # SVG原稿から毎回生成する。
+      # アイコン一式はバイナリのためリポジトリに置かず、SVG原稿から生成する。
       - name: Generate icons
         run: npm run tauri icon app-icon.svg
 
@@ -81,8 +87,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
 
-      # ポータブル版: インストール不要、zipを展開して pita.exe を実行するだけ。
-      # WebView2 は Windows 11 標準搭載のため同梱しない。
+      # ポータブル版: zipを展開して pita.exe を実行するだけ。
       - name: Make portable zip
         shell: pwsh
         run: |
@@ -105,7 +110,6 @@ jobs:
             pita-portable.zip
 
   # v* タグを打ったときだけ、成果物を GitHub Releases に置く。
-  # 利用者は Releases ページからインストーラをダウンロードするだけでよい。
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build-windows
@@ -119,9 +123,6 @@ jobs:
           name: pita-windows-${{ github.sha }}
           path: dist
 
-      # updater 用マニフェスト latest.json を組み立てる（docs/updater.md）。
-      # .sig がない（署名鍵未設定）場合は作らない。その場合アプリは
-      # GitHub Releases API の検知のみ（第1段階）で動く。
       - name: Build latest.json for updater
         shell: bash
         env:
@@ -134,12 +135,11 @@ jobs:
           version = tag.lstrip("v")
           repo = os.environ["REPO"]
           sigs = glob.glob("dist/**/*.sig", recursive=True)
-          # nsis インストーラの署名を優先する
           sig = next((s for s in sigs if "nsis" in s), sigs[0] if sigs else None)
           if not sig:
               print("no .sig found; skipping latest.json (stage 1 detection only)")
               raise SystemExit(0)
-          installer = sig[:-4]  # .sig を除いた本体パス
+          installer = sig[:-4]
           name = os.path.basename(installer)
           manifest = {
               "version": version,
