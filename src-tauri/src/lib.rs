@@ -128,8 +128,8 @@ mod dpapi {
       std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
     };
     unsafe {
-      // windows 0.58 の Param は Option<T> ではなく T / Option<&T> を受ける
-      let _ = LocalFree(HLOCAL(out.pbData.cast()));
+      // windows 0.62（Tauri側と同系統）では Option<T> を受ける
+      let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
     }
     bytes
   }
@@ -289,7 +289,7 @@ mod double_ctrl {
     l_param: LPARAM,
   ) -> LRESULT {
     if n_code >= 0 {
-      let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+      let info = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
       let vk = info.vkCode;
       let is_ctrl = vk == VK_CONTROL.0 as u32
         || vk == VK_LCONTROL.0 as u32
@@ -298,7 +298,7 @@ mod double_ctrl {
       if is_ctrl && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         // キーリピート（押しっぱなし）は無視する
         if !CTRL_DOWN.swap(true, Ordering::SeqCst) {
-          let now = GetTickCount64();
+          let now = unsafe { GetTickCount64() };
           let last = LAST_CTRL_PRESS.load(Ordering::SeqCst);
           if PENDING.load(Ordering::SeqCst) && now.saturating_sub(last) <= DOUBLE_PRESS_MS {
             PENDING.store(false, Ordering::SeqCst);
@@ -318,7 +318,7 @@ mod double_ctrl {
         PENDING.store(false, Ordering::SeqCst);
       }
     }
-    CallNextHookEx(None, n_code, w_param, l_param)
+    unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
   }
 
   pub fn start(app: tauri::AppHandle) {
@@ -328,8 +328,8 @@ mod double_ctrl {
         Ok(handle) => HINSTANCE(handle.0),
         Err(_) => return,
       };
-      // windows 0.58 の Param は Option<T> ではなく T / Option<&T> を受ける
-      if SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0).is_err() {
+      // windows 0.62（Tauri側と同系統）では Option<T> を受ける
+      if SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module), 0).is_err() {
         return;
       }
       // 低レベルフックは設置スレッドのメッセージループで呼ばれる
@@ -379,10 +379,10 @@ mod clipboard_listener {
         LRESULT(0)
       }
       WM_DESTROY => {
-        PostQuitMessage(0);
+        unsafe { PostQuitMessage(0) };
         LRESULT(0)
       }
-      _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+      _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
     }
   }
 
