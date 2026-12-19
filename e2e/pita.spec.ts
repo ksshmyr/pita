@@ -124,6 +124,7 @@ test('ピン留めして定型文ビューに表示される', async ({ page }) 
   await paste(page, 'お世話になっております')
   await paste(page, '一時的なメモ')
   await page.locator('.history-item').nth(1).hover()
+  await page.waitForTimeout(350) // 出現直後の誤クリック防止ガードが解けるまで待つ
   await page.locator('.history-item').nth(1).locator('.pin-button').click()
   await expect(page.locator('.history-notice')).toContainText('ピン留めしました')
   // Tabで 新しい順 → よく使う順 → 定型文

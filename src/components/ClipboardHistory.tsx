@@ -165,7 +165,19 @@ export default function ClipboardHistory() {
       Number(localStorage.getItem(USE_COUNT_KEY) ?? 0) < 5,
   )
   const [discardArmed, setDiscardArmed] = useState(false)
+  // 非カーソル行へマウスが入った直後は、出現した行アクションを受け付けない。
+  // 「行をクリック＝コピー」のつもりが右端の×削除になる事故を防ぐ。
+  const [guardedActionsId, setGuardedActionsId] = useState<string | null>(null)
   const editorSnapshotRef = useRef('')
+  const editorRef = useRef<HTMLDivElement>(null)
+  const guardTimer = useRef<number | undefined>(undefined)
+  const guardRef = useRef<{ id: string; until: number } | null>(null)
+  // FIFOを連打されても同じ1件を二度貼らないよう、最新キューをrefでも持つ
+  const queueRef = useRef<FifoQueue | null>(null)
+  const updateQueue = (next: FifoQueue | null) => {
+    queueRef.current = next
+    setQueue(next)
+  }
   const fileInputRef = useRef<HTMLInputElement>(null)
   const csvInputRef = useRef<HTMLInputElement>(null)
   const editTextRef = useRef<HTMLTextAreaElement>(null)
@@ -299,6 +311,11 @@ export default function ClipboardHistory() {
       ? 0
       : Math.min(Math.max(cursor, 0), visible.length - 1)
   const pinnedCount = useMemo(() => items.filter((i) => i.pinned).length, [items])
+  // まとめ/FIFOの実行順（joinForPaste/startFifoと同じ順）を番号で見せる
+  const selectedOrder = useMemo(() => {
+    const ordered = items.filter((i) => selected.has(i.id)).reverse()
+    return new Map(ordered.map((item, index) => [item.id, index + 1]))
+  }, [items, selected])
 
   // OSクリップボード自動監視（Tauri版のみ）。Rust側が Windows の
   // WM_CLIPBOARDUPDATE を受けて "clipboard-changed" を送るので、
@@ -393,25 +410,42 @@ export default function ClipboardHistory() {
       ?.scrollIntoView({ block: 'nearest' })
   }, [safeCursor, visible])
 
-  const copyText = async (text: string, message: string) => {
+  const copyText = async (text: string, message: string): Promise<boolean> => {
+    try {
+      await writeClipboardText(text)
+    } catch {
+      flash('コピーできませんでした')
+      return false
+    }
     lastSeenRef.current = text
-    await writeClipboardText(text)
     flash(message)
+    return true
   }
 
   // 選択したらコピーして隠れる。自動貼り付けは設定の既定に従い、
   // Alt併用で逆転する（クリボー式）。FIFOは明示操作なので常に貼る。
-  const copyAndHide = (item: HistoryItem, mode: 'default' | 'invert' | 'paste' = 'default') => {
+  // コピーに失敗したら順序・カーソル・表示を変えず、通知だけ出す。
+  const copyAndHide = async (
+    item: HistoryItem,
+    mode: 'default' | 'invert' | 'paste' = 'default',
+  ): Promise<boolean> => {
     const autoPaste =
       mode === 'paste' ? true : mode === 'invert' ? !autoPasteDefault : autoPasteDefault
-    const write =
-      item.kind === 'image' && item.imageDataUrl
-        ? writeClipboardImage(item.imageDataUrl).then(() => {
-            lastSeenImageRef.current = item.imageDataUrl ?? null
-            flash('コピーしました')
-          })
-        : copyText(item.text, 'コピーしました')
-    void write.then(() => (autoPaste ? hideAndPaste() : hideWindow()))
+    let copied: boolean
+    if (item.kind === 'image' && item.imageDataUrl) {
+      try {
+        await writeClipboardImage(item.imageDataUrl)
+        lastSeenImageRef.current = item.imageDataUrl
+        flash('コピーしました')
+        copied = true
+      } catch {
+        flash('コピーできませんでした')
+        copied = false
+      }
+    } else {
+      copied = await copyText(item.text, 'コピーしました')
+    }
+    if (!copied) return false
     // 使った項目は先頭へ移るので、カーソルも先頭へ追従させる。
     // 残すと次にEnterしたとき別の項目をコピーしてしまう（E2Eで発見）。
     setCursor(0)
@@ -427,6 +461,9 @@ export default function ClipboardHistory() {
           })
         : addToHistory(prev, item.text),
     )
+    if (autoPaste) await hideAndPaste()
+    else await hideWindow()
+    return true
   }
 
   const handlePaste = (event: React.ClipboardEvent) => {
@@ -509,7 +546,7 @@ export default function ClipboardHistory() {
       toggleSelected(item)
       return
     }
-    copyAndHide(item, event.altKey ? 'invert' : 'default')
+    void copyAndHide(item, event.altKey ? 'invert' : 'default')
   }
 
   const startEditing = (item: HistoryItem) => {
@@ -611,27 +648,34 @@ export default function ClipboardHistory() {
   const startQueue = () => {
     const next = startFifo(items, selected)
     if (next.items.length === 0) return
-    setQueue(next)
+    updateQueue(next)
     setSelected(new Set())
+    anchorRef.current = null
     flash(`FIFO開始: ${next.items.length}件を順に貼ります`)
     searchRef.current?.focus()
   }
 
-  const pasteNextInQueue = () => {
-    if (!queue) return
-    const current = fifoCurrent(queue)
+  const pasteNextInQueue = async () => {
+    const active = queueRef.current ?? queue
+    if (!active) return
+    const current = fifoCurrent(active)
     if (!current) {
-      setQueue(null)
+      updateQueue(null)
       return
     }
-    const advanced = fifoAdvance(queue)
-    setQueue(fifoDone(advanced) ? null : advanced)
-    copyAndHide(current, 'paste')
+    // 連打でも同じ1件を二度貼らないよう先に進め、コピー失敗時だけ戻す
+    const advanced = fifoAdvance(active)
+    const next = fifoDone(advanced) ? null : advanced
+    updateQueue(next)
+    if (!(await copyAndHide(current, 'paste')) && queueRef.current === next) {
+      updateQueue(active)
+    }
   }
 
   const undoQueue = () => {
-    if (!queue || queue.index === 0) return
-    setQueue(fifoUndo(queue))
+    const active = queueRef.current ?? queue
+    if (!active || active.index === 0) return
+    updateQueue(fifoUndo(active))
     flash('1件戻しました')
   }
 
@@ -694,6 +738,22 @@ export default function ClipboardHistory() {
       })
       return
     }
+    if (inEditor && event.key === 'Tab') {
+      // エディタ表示中はTabをエディタ内で循環させ、背後へ漏らさない
+      const focusables = editorRef.current?.querySelectorAll<HTMLElement>(
+        'input:not([type="hidden"]), textarea, button:not(:disabled)',
+      )
+      if (focusables && focusables.length > 0) {
+        event.preventDefault()
+        const list = [...focusables]
+        const current = list.indexOf(document.activeElement as HTMLElement)
+        const next = event.shiftKey
+          ? list[(current - 1 + list.length) % list.length]
+          : list[(current + 1) % list.length]
+        next.focus()
+      }
+      return
+    }
     if (inTextField && !pauseToggle) {
       if (event.key === 'Escape') {
         if (inEditor) closeEditor()
@@ -747,18 +807,22 @@ export default function ClipboardHistory() {
         setItems((prev) => togglePin(prev, item.id))
         flash(item.pinned ? 'ピン留めを外しました' : '定型文にピン留めしました')
       }
+    } else if (event.key === 'Enter' && queue && !inEditor) {
+      // FIFO中は検索文字があってもEnterはFIFOを進める（キューバー表示と一致させる）
+      event.preventDefault()
+      void pasteNextInQueue()
     } else if (event.altKey && event.key === 'Enter' && !inEditor) {
       const item = visible[safeCursor]
       if (item) {
         event.preventDefault()
-        copyAndHide(item, 'invert')
+        void copyAndHide(item, 'invert')
       }
     } else if (event.altKey && !inEditor) {
       const index = indexForQuickKey(event.key)
       const item = index >= 0 ? visible[index] : undefined
       if (item) {
         event.preventDefault()
-        copyAndHide(item)
+        void copyAndHide(item)
       }
     } else if (event.key === 'Delete' && !inEditor && !query) {
       // 検索文字の削除と衝突しないよう、クエリが空のときだけ行を消す
@@ -801,14 +865,11 @@ export default function ClipboardHistory() {
     ) {
       event.preventDefault()
       undoQueue()
-    } else if (event.key === 'Enter' && queue && !query && !inEditor) {
-      event.preventDefault()
-      pasteNextInQueue()
     } else if (event.key === 'Enter' && !inEditor) {
       const item = visible[safeCursor]
       if (item) {
         event.preventDefault()
-        copyAndHide(item)
+        void copyAndHide(item)
       }
     } else if (event.key === 'Escape') {
       if (inEditor) {
@@ -821,8 +882,9 @@ export default function ClipboardHistory() {
         setCursor(0)
       } else if (selected.size > 0) {
         setSelected(new Set())
+        anchorRef.current = null
       } else if (queue) {
-        setQueue(null)
+        updateQueue(null)
         flash('FIFOを終了しました')
       } else {
         void hideWindow()
@@ -839,7 +901,7 @@ export default function ClipboardHistory() {
 
   return (
     <main
-      className="clipboard-history"
+      className={`clipboard-history${showSettings ? ' settings-open' : ''}`}
       aria-label="クリップボード履歴"
       aria-busy={!loaded}
       onPaste={handlePaste}
@@ -905,12 +967,29 @@ export default function ClipboardHistory() {
         </div>
       )}
 
+      {paused && (
+        <div className="paused-bar" role="status">
+          <span>監視を一時停止中です（コピーは記録されません）</span>
+          <button
+            type="button"
+            className="paused-resume"
+            onClick={() => {
+              setPaused(false)
+              flash('監視を再開しました')
+              searchRef.current?.focus()
+            }}
+          >
+            再開する
+          </button>
+        </div>
+      )}
+
       {queue && fifoCurrent(queue) && (
         <div className="queue-bar">
           <span className="queue-label">
             FIFO 次（残り{fifoRemaining(queue)}件）: {fifoPreview(fifoCurrent(queue)!)}
           </span>
-          <button type="button" className="queue-paste" onClick={pasteNextInQueue}>
+          <button type="button" className="queue-paste" onClick={() => void pasteNextInQueue()}>
             貼る (Enter)
           </button>
           <button
@@ -925,7 +1004,7 @@ export default function ClipboardHistory() {
           <button
             type="button"
             className="queue-button"
-            onClick={() => setQueue(null)}
+            onClick={() => updateQueue(null)}
           >
             終了
           </button>
@@ -984,7 +1063,7 @@ export default function ClipboardHistory() {
             </p>
           )}
           <div className="settings-group">
-            <span className="settings-label">表示位置</span>
+            <span className="settings-label">表示位置（Windows版で有効）</span>
             <div className="position-options" role="radiogroup" aria-label="表示位置">
               {DISPLAY_POSITION_MODES.map((mode) => (
                 <label key={mode} className="position-option">
@@ -1006,6 +1085,7 @@ export default function ClipboardHistory() {
                 ? '履歴はWindowsの暗号化（DPAPI）で保存されています。'
                 : 'Web版の履歴は平文で保存されています（Windows版はDPAPIで暗号化）。'}
               パスフレーズを入れると、書き出すファイルを暗号化します。
+              {!backupPassphrase && ' 空のまま書き出すと平文JSONになります。'}
             </p>
             <input
               className="patterns-input"
@@ -1096,7 +1176,7 @@ export default function ClipboardHistory() {
       )}
 
       {editingId && (
-        <div className="snippet-editor">
+        <div className="snippet-editor" ref={editorRef}>
           <div className="snippet-editor-row">
             <input
               className="snippet-field"
@@ -1186,7 +1266,30 @@ export default function ClipboardHistory() {
                   .filter(Boolean)
                   .join(' ')}
                 onClick={(e) => handleItemClick(e, item, index)}
-                onMouseEnter={() => setCursor(index)}
+                onMouseEnter={() => {
+                  const actionsWereVisible =
+                    index === safeCursor || item.pinned || selected.has(item.id)
+                  setCursor(index)
+                  window.clearTimeout(guardTimer.current)
+                  if (actionsWereVisible) {
+                    guardRef.current = null
+                    setGuardedActionsId(null)
+                  } else {
+                    // 出現したばかりの×/✎を即クリックで踏まないよう短く無効化する。
+                    // Reactの再描画がmousedownに間に合わないことがあるためrefでも持つ。
+                    guardRef.current = { id: item.id, until: Date.now() + 300 }
+                    setGuardedActionsId(item.id)
+                    guardTimer.current = window.setTimeout(
+                      () => setGuardedActionsId(null),
+                      300,
+                    )
+                  }
+                }}
+                onMouseLeave={() => {
+                  window.clearTimeout(guardTimer.current)
+                  guardRef.current = null
+                  setGuardedActionsId(null)
+                }}
                 title={item.kind === 'image' ? '画像' : item.text}
                 id={`history-option-${item.id}`}
                 role="option"
@@ -1236,7 +1339,18 @@ export default function ClipboardHistory() {
                   <span>{formatRelativeTime(item.copiedAt, now)}</span>
                   {item.useCount > 1 && <span title={`${item.useCount}回使用`}>×{item.useCount}</span>}
                 </span>
-                <span className="item-actions">
+                <span
+                  className={`item-actions${guardedActionsId === item.id ? ' guarded' : ''}`}
+                  onClickCapture={(e) => {
+                    const guard = guardRef.current
+                    if (guard?.id === item.id && Date.now() < guard.until) {
+                      // 出現直後のアクションクリックは行クリックとして扱う
+                      e.stopPropagation()
+                      e.preventDefault()
+                      handleItemClick(e, item, index)
+                    }
+                  }}
+                >
                   <button
                     type="button"
                     tabIndex={-1}
@@ -1304,7 +1418,13 @@ export default function ClipboardHistory() {
                   </button>
                 </span>
                 {selected.has(item.id) && (
-                  <span className="selected-check" aria-hidden="true">✓</span>
+                  <span
+                    className="selected-check"
+                    aria-hidden="true"
+                    title={`まとめ/FIFOの${selectedOrder.get(item.id)}番目`}
+                  >
+                    {selectedOrder.get(item.id)}
+                  </span>
                 )}
               </div>
             </li>
@@ -1356,9 +1476,14 @@ export default function ClipboardHistory() {
                   ? `テキスト${textCount}件をまとめました（画像は除く）`
                   : `${selected.size}件をまとめました`) +
                   (hiddenCount > 0 ? `（検索で非表示の${hiddenCount}件を含む）` : ''),
-              ).then(() => (autoPaste ? hideAndPaste() : hideWindow()))
-              setSelected(new Set())
-              searchRef.current?.focus()
+              ).then(async (copied) => {
+                if (!copied) return // 失敗時は選択を残して再試行できるようにする
+                setSelected(new Set())
+                anchorRef.current = null
+                searchRef.current?.focus()
+                if (autoPaste) await hideAndPaste()
+                else await hideWindow()
+              })
             }}
           >
             {selected.size}件をまとめて{autoPasteDefault ? '貼る' : 'コピー'}
@@ -1376,6 +1501,7 @@ export default function ClipboardHistory() {
             className="join-clear"
             onClick={() => {
               setSelected(new Set())
+              anchorRef.current = null
               searchRef.current?.focus()
             }}
           >

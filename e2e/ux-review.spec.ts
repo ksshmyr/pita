@@ -74,6 +74,7 @@ test('マウスだけでも行の選択ボタンでまとめ選択できる', as
   await rows.nth(0).hover()
   await rows.nth(0).locator('.select-button').click()
   await rows.nth(1).hover()
+  await page.waitForTimeout(350) // 出現直後の誤クリック防止ガードが解けるまで待つ
   await rows.nth(1).locator('.select-button').click()
   await expect(page.locator('.history-item.selected')).toHaveCount(2)
   // 選択解除ボタンで戻れる
@@ -145,4 +146,82 @@ test('リストがlistboxとして読み上げ可能で、カーソルがactived
   expect(active).toBeTruthy()
   await expect(page.locator(`#${active}`)).toContainText('二番目')
   await expect(page.locator('html')).toHaveAttribute('lang', 'ja')
+})
+
+test('非カーソル行の右端を即クリックしても削除されずコピーされる', async ({ page }) => {
+  await paste(page, '甲の行')
+  await paste(page, '乙の行')
+  const row = page.locator('.history-item').nth(1)
+  const box = await row.boundingBox()
+  if (!box) throw new Error('row not visible')
+  await page.mouse.click(box.x + box.width - 27, box.y + box.height / 2)
+  await expect(page.locator('.history-item')).toHaveCount(2)
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe('甲の行')
+})
+
+test('コピー失敗時は通知し、順序もカーソルも変えない', async ({ page }) => {
+  await paste(page, '甲の行')
+  await paste(page, '乙の行')
+  await page.keyboard.press('ArrowDown')
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+  })
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.history-notice')).toContainText('コピーできませんでした')
+  await expect(page.locator('.history-item .item-text')).toHaveText(['乙の行', '甲の行'])
+  await expect(page.locator('.history-item.cursor .item-text')).toHaveText('甲の行')
+})
+
+test('FIFO中は検索文字があってもEnterでFIFOが進む', async ({ page }) => {
+  await paste(page, '甲')
+  await paste(page, '乙')
+  await page.keyboard.press('Control+Space')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Control+Space')
+  await page.locator('.history-fifo').click()
+  await page.locator('.history-search').fill('乙')
+  await page.keyboard.press('Enter')
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe('甲')
+  await expect(page.locator('.queue-label')).toContainText('残り1件')
+})
+
+test('まとめ選択の順序が番号バッジで分かる', async ({ page }) => {
+  await paste(page, '甲')
+  await paste(page, '乙')
+  await page.keyboard.press('Control+Space')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Control+Space')
+  await expect(page.locator('.history-item').nth(0).locator('.selected-check')).toHaveText('2')
+  await expect(page.locator('.history-item').nth(1).locator('.selected-check')).toHaveText('1')
+})
+
+test('定型文エディタではTabがエディタ内を循環する', async ({ page }) => {
+  await paste(page, '編集対象')
+  await page.keyboard.press('F2')
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press('Tab')
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.activeElement?.closest('.snippet-editor') !== null),
+      )
+      .toBe(true)
+  }
+})
+
+test('監視一時停止中は帯で分かり、その場で再開できる', async ({ page }) => {
+  await page.keyboard.press('Control+Shift+x')
+  await expect(page.locator('.paused-bar')).toBeVisible()
+  await page.locator('.paused-resume').click()
+  await expect(page.locator('.paused-bar')).toHaveCount(0)
+})
+
+test('設定を開くとリストと全面切替になる', async ({ page }) => {
+  await paste(page, '設定確認')
+  await page.locator('.status-settings').click()
+  await expect(page.locator('.settings-panel')).toBeVisible()
+  await expect(page.locator('.history-list')).toBeHidden()
 })
