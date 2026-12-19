@@ -1,78 +1,102 @@
 # pita
 
-思考を止めないコピペのための、デスクトップ用クリップボード履歴ツール。
+思考を止めないコピペのための、Windows用クリップボード履歴ツール。
 Cliborの速さ × Dittoの記憶 × まとめ貼り。
+
+**pita is a Windows clipboard history tool that does not stop your flow:
+double-tap Ctrl to open, type to search, Enter to paste.**
+
+<!-- スクリーンショット: docs/images/ はバイナリのためsnapshot push不可。GitHub Web UIからアップロード後にここへ画像を差し込む -->
+
+## 1分で試す
+
+1. [Releases](https://github.com/ksshmyr/pita/releases) から最新の
+   `pita_..._x64-setup.exe` をダウンロードしてダブルクリック
+2. スタートメニューから **pita** を起動
+3. 普段どおりコピーする。**Ctrlキーを2回押す**と履歴が出て、
+   ↑↓で選んでEnterで貼り付けられる
+
+インストールしたくない場合は Releases の `pita-portable.zip` を展開して
+`pita.exe` を実行するだけ。
+
+「WindowsによってPCが保護されました」と出たら、個人開発で署名がないため。
+**「詳細情報」→「実行」** で進められる。心配な場合はソースを確認してほしい。
+
+## なぜpitaか
+
+|  | pita | Clibor | Ditto | CopyQ |
+|---|---|---|---|---|
+| 呼び出し | Ctrl2回押し | Ctrl2回押し | Ctrl+` | 設定次第 |
+| 検索 | タイプ即検索（AND） | あり | タイプ即検索 | あり |
+| FIFO連続貼り付け | Ctrl+Vで1件ずつ | Ctrl+Vで1件ずつ | なし | コマンドで代替 |
+| 定型文 | グループ・メモ・CSV入出力 | 一級市民 | グループで代替 | コマンドで代替 |
+| 秘密情報の除外 | 既定で記録しない | 除外リスト | 平文DBが弱点 | 形式ベースで無視 |
+| 保存の暗号化 | Windows DPAPI | 暗号化 | 平文 | — |
+| ソース | 公開（MIT） | 非公開 | GPL-3.0 | GPL-3.0 |
+
+詳しい比較: [docs/comparison.md](docs/comparison.md)
 
 ## 機能
 
 - コピーしたテキストと画像を自動で履歴に記録（テキスト最大10,000件、画像最大20件）
 - Ctrl 2回押しで呼び出し（代替: Ctrl+Shift+V）、↑↓で選択、Enterで自動貼り付け（Alt+Enterはコピーのみ）
-- タイプ検索（空白区切りAND）、Escでクリア
-- Ctrl+クリック／Shift+クリック複数選択のまとめコピー（コピーした順に連結）
-- 新しい順 / よく使う順 / 定型文 の切り替え（Tab）
-- Alt+1〜9/a〜z で1キー即選択
-- 定型文: ピン留め（Ctrl+P、削除免除＋上位固定）、グループ、メモ検索、追加・編集・削除画面、CSV入出力（グループ名,メモ,本文／UTF-8・Shift_JIS対応）
+- タイプ検索（空白区切りAND、全角・半角カナ吸収）、検索一致ハイライト
+- FIFO/LIFO連続貼り付け: モード開始→順にコピー→Ctrl+Vを押すたびに1件ずつ。
+  モード中のコピーは履歴に残さずキューだけに残す。キュー編集・連結・1件戻す・
+  改行区切りを1行ずつ、に対応
+- まとめ貼り: Ctrl+クリック／Shift+クリック複数選択をコピーした順に連結
+- 定型文: ピン留め、グループ、メモ検索、追加・編集・削除、CSV入出力（UTF-8・Shift_JIS）
 - 除外ルール: パスワードらしい文字列やトークンは既定で記録しない。
-  正規表現パターンの追加と、監視の一時停止（Ctrl+Shift+X）も可能
+  平文・正規表現パターン追加、監視の一時停止（Ctrl+Shift+X）
+- 保存はWindows DPAPIで暗号化。バックアップはパスフレーズ任意の暗号化JSON
+- 新しい順 / よく使う順 / 定型文 の切り替え、Alt+1〜9/a〜z で1キー即選択
 - ライト/ダークはOSに追従
 
-## インストール（Windows、開発知識不要）
 
-1. このページ右側の **Releases** を開き、最新版を選ぶ
-2. **`pita_..._x64-setup.exe`**（インストーラ）をダウンロードする
-3. ダウンロードしたファイルをダブルクリックし、画面の案内どおりに進める
-4. インストールが終わったら、スタートメニューから **pita** を起動する
-5. あとは普段どおりコピーするだけ。**Ctrlキーを2回押す**と履歴が出て、
-   ↑↓で選んでEnterで貼り付けられる
+## キー操作
 
-### 「WindowsによってPCが保護されました」と出たら
+| キー | 動作 |
+|---|---|
+| Ctrl 2回押し | 呼び出し |
+| ↑ / ↓ | 選択移動 |
+| Enter | 貼り付け（Alt+Enterはコピーのみ） |
+| 文字入力 | そのまま検索 |
+| Esc | 検索クリア → 選択解除 → FIFO終了 → 閉じる |
+| Tab / Shift+Tab | 新しい順 / よく使う順 / 定型文 |
+| Ctrl+P | ピン留め |
+| Delete | 行削除（Ctrl+Zで元に戻す） |
+| Ctrl+Shift+X | 監視の一時停止 |
+| Ctrl+, | 設定 |
+| FIFO中 Ctrl+V | 次の1件を貼る |
+| FIFO中 Ctrl+Shift+Z | 1件戻す |
 
-個人開発のアプリのため、署名がなく警告が出ることがある。
-**「詳細情報」→「実行」** の順に押せばインストールできる。
-心配な場合は、このリポジトリのソースを確認してから使ってほしい。
+## 起動時に自動で立ち上げる
 
-### インストールせずに使いたい場合（ポータブル版）
+`Win + R` → `shell:startup` → 開いたフォルダにpitaのショートカットを入れる。
 
-Releases の **`pita-portable.zip`** をダウンロードして展開し、
-中の `pita.exe` をダブルクリックするだけ。不要になったらフォルダごと消せばよい。
+## アンインストール
 
-### パソコン起動時に自動で立ち上げたい場合
-
-1. `Win + R` キーを押し、`shell:startup` と入力してEnter
-2. 開いたフォルダに、pita のショートカットを入れる
-   （スタートメニューの pita を右クリック →「ファイルの場所を開く」→
-   ショートカットをコピーして貼り付け）
-
-### アンインストール
-
-Windowsの「設定」→「アプリ」→「インストールされているアプリ」→
-**pita** →「アンインストール」。ポータブル版はフォルダを削除するだけ。
-
-## 使い方・ビルド
-
-- Windowsでビルドして使う手順: [docs/windows-build.md](docs/windows-build.md)
-- Tauriセットアップ: [docs/tauri-setup.md](docs/tauri-setup.md)
-- 要件定義: [docs/requirements.md](docs/requirements.md)
-- クリボー・Ditto・CopyQとの比較と方針: [docs/comparison.md](docs/comparison.md)
+Windowsの「設定」→「アプリ」→ pita →「アンインストール」。
+ポータブル版はフォルダを削除するだけ。
 
 ## 開発
 
 ```sh
 npm install
-npm test          # ユニットテスト
-npm run dev       # Web版（貼り付けで履歴追加）
-npm run tauri dev # デスクトップ版（要Rust）
+npm test              # ユニットテスト
+npm run test:e2e      # E2E（初回は npx playwright install chromium）
+npm run dev           # Web版
+npm run tauri dev     # デスクトップ版（要Rust）
 ```
 
-### E2Eテスト
+- 要件定義: [docs/requirements.md](docs/requirements.md)
+- 構造図解: [docs/architecture.md](docs/architecture.md)
+- Windowsビルド: [docs/windows-build.md](docs/windows-build.md)
+- 公開計画: [docs/launch.md](docs/launch.md)
 
-Web版UIをPlaywrightで自動操作して検証します（履歴追加、検索、キーボード操作、
-まとめ選択、並び替え、除外ルール、一時停止、ピン留め、FIFO、空状態）。
-Ctrl2回押し・自動貼り付け・クリップボード監視などWindows実機依存の部分は対象外です。
+## ライセンス
 
-```sh
-npx playwright install chromium  # 初回のみ
-npm run test:e2e
-```
+[MIT](LICENSE)
 
-既存のChromiumを使う場合は `PITA_CHROMIUM=/path/to/chrome npm run test:e2e`。
+役に立ったら、starをもらえると他の人にも見つけてもらいやすくなります。
+If pita saved you time, a star helps others find it.
