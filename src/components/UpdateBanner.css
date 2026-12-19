@@ -1,4 +1,12 @@
+/*
+ * 更新通知も本体と同じ墨色と生成り、角2px、影なし。
+ * 本体の外に描かれるため、色はここで完結させる。
+ */
 .update-banner {
+  --update-bg: #faf6ec;
+  --update-text: #26221c;
+  --update-border: #26221c;
+
   position: fixed;
   bottom: 48px;
   left: 50%;
@@ -8,23 +16,31 @@
   align-items: center;
   gap: 8px;
   max-width: calc(100% - 16px);
-  padding: 6px 8px 6px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
-  background: var(--surface, Canvas);
-  color: var(--text, CanvasText);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  padding: 5px 6px 5px 12px;
+  border-radius: 2px;
+  border: 1px solid var(--update-border);
+  background: var(--update-bg);
+  color: var(--update-text);
   font-size: 12px;
   white-space: nowrap;
 }
 
+@media (prefers-color-scheme: dark) {
+  .update-banner {
+    --update-bg: #23201a;
+    --update-text: #ece4d2;
+    --update-border: #ece4d2;
+  }
+}
+
 .update-banner-action {
-  border: none;
-  border-radius: 999px;
-  padding: 6px 12px;
+  border: 1px solid var(--update-text);
+  border-radius: 2px;
+  padding: 5px 12px;
   min-height: 28px;
-  background: #c2410c;
-  color: #fff;
+  background: var(--update-text);
+  color: var(--update-bg);
+  font: inherit;
   font-size: 12px;
   cursor: pointer;
 }

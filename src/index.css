@@ -12,12 +12,13 @@
 
 body {
   margin: 0;
-  background: #fafaf8;
+  /* 本体の生成り地と揃え、起動直後の色の跳ねをなくす */
+  background: #f3eee3;
 }
 
 @media (prefers-color-scheme: dark) {
   body {
-    background: #17191c;
+    background: #1b1915;
   }
 }
 
