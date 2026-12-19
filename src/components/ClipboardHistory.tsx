@@ -1131,8 +1131,7 @@ export default function ClipboardHistory() {
       {showHint && (
         <div className="first-hint">
           <span>
-            タイプで検索 · ↑↓+Enterで貼る · Ctrl+クリック／行の＋でまとめ選択 ·
-            ⚙（Ctrl+,）にキー操作一覧
+            タイプで検索 · ↑↓+Enterで貼る · ⚙（Ctrl+,）にキー一覧
           </span>
           <button
             type="button"
@@ -1170,7 +1169,7 @@ export default function ClipboardHistory() {
         <div className="queue-bar" role="status" aria-label={`${queue.mode.toUpperCase()}モード`}>
           <div className="queue-head">
             <span className="queue-label">
-              {queue.mode.toUpperCase()} 次（残り{fifoRemaining(queue)}件）:{' '}
+              {queue.mode.toUpperCase()} 残り{fifoRemaining(queue)}件 · 次 
               {fifoCurrent(queue)
                 ? fifoPreview(fifoCurrent(queue)!)
                 : 'コピーすると集まります'}
@@ -1211,11 +1210,6 @@ export default function ClipboardHistory() {
               終了
             </button>
           </div>
-          <p className="queue-hint">
-            {isTauri()
-              ? '貼り付け先でCtrl+Vを押すたびに1件貼ります。コピーするとキューに追加。Ctrl+Shift+Zで1件戻す、Escで終了。'
-              : 'Enterで1件ずつ貼ります。貼り付けで追加するとキューに集まります。Ctrl+Shift+Zで1件戻す、Escで終了。'}
-          </p>
           {queue.items.length > 0 && (
             <ol className="queue-list" aria-label="キューの中身">
               {queue.items.map((item, position) => (

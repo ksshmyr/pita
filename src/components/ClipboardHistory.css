@@ -16,7 +16,7 @@
   --pita-cursor: rgba(15, 118, 110, 0.13);
   --pita-selected: rgba(15, 118, 110, 0.07);
   --pita-warn: #b45309;
-  --pita-on-accent: #ffffff;
+  --pita-on-accent: #faf6ec;
   --pita-font: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP",
     "Yu Gothic UI", "Segoe UI", sans-serif;
   --pita-mono: "SF Mono", "Cascadia Mono", Consolas, "Noto Sans Mono", monospace;
@@ -1026,3 +1026,154 @@ input:focus-visible {
   text-align: center;
   border-radius: 14px;
 }
+
+/* --- UI v3: 無骨な道具（2026-12-19 grill決定: 美しさ最優先/無骨/高密度） ---
+   意図: 作業台の鉄とコンクリート。角丸と影を排し、罫線・刻印のような
+   等幅数字・墨1色で構成する。装飾は状態表示だけに使う。 */
+.clipboard-history {
+  --pita-bg: #f3eee3;
+  --pita-surface: #faf6ec;
+  --pita-text: #26221c;
+  --pita-muted: #575046;
+  --pita-faint: #655c4e;
+  --pita-border: #d6cdb8;
+  --pita-accent: #26221c;
+  --pita-accent-soft: rgba(38, 34, 28, 0.07);
+  --pita-cursor: rgba(38, 34, 28, 0.1);
+  --pita-selected: rgba(38, 34, 28, 0.05);
+  --pita-warn: #8c3a1b;
+  --pita-on-accent: #faf6ec;
+  --pita-input-border: #8a7f68;
+  font-size: 13.5px;
+}
+@media (prefers-color-scheme: dark) {
+  .clipboard-history {
+    --pita-bg: #1b1915;
+    --pita-surface: #23201a;
+    --pita-text: #ece4d2;
+    --pita-muted: #c4bba6;
+    --pita-faint: #b0a58e;
+    --pita-border: #3d382e;
+    --pita-accent: #ece4d2;
+    --pita-accent-soft: rgba(236, 228, 210, 0.09);
+    --pita-cursor: rgba(236, 228, 210, 0.13);
+    --pita-selected: rgba(236, 228, 210, 0.06);
+    --pita-warn: #fbbf24;
+    --pita-on-accent: #26221c;
+    --pita-input-border: #7a7260;
+  }
+}
+/* 角丸・影を排す。ボタンは鉄板、入力は溝 */
+.clipboard-history button,
+.clipboard-history input,
+.clipboard-history textarea,
+.quick-key,
+.selected-check,
+.history-notice {
+  border-radius: 2px !important;
+}
+.history-notice {
+  box-shadow: none;
+  border: 1px solid var(--pita-text);
+  bottom: 42px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+/* 検索バー: 36px級の1行、上端に墨の刻線 */
+.search-bar {
+  padding: 5px 10px;
+  gap: 6px;
+  border-top: 3px solid var(--pita-text);
+}
+.history-search { font-size: 14px; }
+.search-count { font-size: 11px; letter-spacing: 0.04em; }
+/* ヒントは1行に切り詰める */
+.first-hint {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: var(--pita-surface);
+}
+.first-hint span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.first-hint-close { min-width: 24px; min-height: 24px; font-size: 14px; }
+.paused-bar { padding: 3px 10px; font-size: 11.5px; }
+.paused-resume { min-height: 24px; border-radius: 2px; }
+/* FIFOバー: 1行の見出し＋詰めたキュー（最大3行分でスクロール） */
+.queue-bar {
+  gap: 2px;
+  padding: 5px 10px 4px;
+  background: var(--pita-surface);
+  border-bottom: 2px solid var(--pita-accent);
+  font-size: 12px;
+}
+.queue-head { gap: 5px; flex-wrap: nowrap; }
+.queue-label { font-family: var(--pita-mono); font-size: 12px; }
+.queue-paste, .queue-button {
+  padding: 3px 9px;
+  font-size: 12px;
+  min-height: 26px;
+}
+.queue-button { border-color: var(--pita-input-border); }
+.queue-list { max-height: 66px; scrollbar-width: thin; }
+.queue-item { padding: 1px 0; gap: 6px; line-height: 1.35; }
+.queue-pos { min-width: 18px; font-family: var(--pita-mono); font-size: 11px; }
+.queue-mini { padding: 2px 5px; border-color: var(--pita-input-border); }
+/* リスト: 行を詰め、罫線で刻む */
+.history-list { padding: 0; scrollbar-width: thin; }
+.group-header {
+  padding: 7px 10px 2px;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  font-family: var(--pita-mono);
+}
+.history-item {
+  gap: 8px;
+  padding: 4px 8px 4px 7px;
+  line-height: 1.35;
+  border-bottom: 1px solid color-mix(in srgb, var(--pita-border) 55%, transparent);
+}
+.history-item.cursor { box-shadow: inset 4px 0 0 var(--pita-accent); }
+.quick-key {
+  width: 17px;
+  font-size: 10.5px;
+  border-color: var(--pita-input-border);
+  background: transparent;
+  padding: 0;
+  line-height: 1.5;
+}
+.item-note { font-size: 11px; }
+.item-preview { font-size: 11.5px; line-height: 1.4; }
+.item-meta { font-size: 10.5px; gap: 6px; }
+.pin-button, .edit-button, .delete-button, .select-button {
+  min-width: 25px; min-height: 25px; font-size: 13px;
+}
+.item-image img { height: 28px; border-radius: 2px; }
+/* まとめ/FIFOボタン: 帯として1行、薄く */
+.join-actions { margin: 5px 10px; gap: 5px; }
+.history-join, .history-fifo, .join-clear {
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.history-fifo { border-color: var(--pita-accent); }
+/* フッタ: 刻印のような等幅1行 */
+.status-bar {
+  padding: 3px 10px;
+  gap: 9px;
+  font-size: 11px;
+  font-family: var(--pita-mono);
+}
+.status-sort {
+  background: transparent;
+  border: 1px solid var(--pita-accent);
+  min-height: 22px;
+  padding: 1px 8px;
+}
+.status-settings { min-width: 26px; min-height: 26px; }
+/* 設定・定型文も同じ鉄板に */
+.snippet-actions { padding: 5px 10px; }
+.snippet-add, .snippet-save { padding: 5px 12px; }
+.settings-panel { padding: 9px 10px; gap: 6px; }
