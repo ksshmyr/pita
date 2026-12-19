@@ -1245,3 +1245,37 @@ input:focus-visible {
   min-width: 52px;
   text-align: right;
 }
+
+/* --- 任天堂方式: 使われないボタンを隠す（2026-12-20 grill決定） ---
+   初見で使われない要素は常時出さず、ホバー/カーソル/文脈がある時だけ出す。
+   状態（ピン留め済み等）は印だけ常時見せ、操作ボタンは隠す。 */
+.history-item.pinned:not(:hover):not(.cursor):not(:focus-within) .item-actions {
+  visibility: hidden;
+  opacity: 0;
+}
+.pinned-mark {
+  display: inline-flex;
+  align-items: center;
+  color: var(--pita-accent);
+}
+.pinned-mark svg { width: 11px; height: 11px; }
+.search-icon { display: inline-flex; align-items: center; }
+.pin-button svg, .edit-button svg { display: block; }
+/* キューの途中編集（↑↓×）は、その行に触れた時だけ出す。
+   visibilityで消すと直接クリックの到達判定が通らないためopacityで隠す */
+.queue-item-actions {
+  opacity: 0;
+}
+.queue-item:hover .queue-item-actions,
+.queue-item:focus-within .queue-item-actions {
+  opacity: 1;
+}
+/* 設定は記号でなく文字（Switch OS方式） */
+.status-settings {
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 8px;
+  border: 1px solid var(--pita-input-border);
+  color: var(--pita-text);
+  margin-left: auto;
+}

@@ -108,6 +108,16 @@ import {
   updateSnippet,
 } from '../lib/templates'
 import { expandMacros, inspectMacros, type MacroWarning } from '../lib/macro'
+import {
+  activeHintContext,
+  HINT_TEXTS,
+  markHintSeen,
+  parseSeenHints,
+  serializeSeenHints,
+  shouldShowHint,
+  type HintContext,
+} from '../lib/hint'
+import { EditIcon, SearchIcon, StarIcon } from './icons'
 import './ClipboardHistory.css'
 
 const SORT_KEY = 'pita-sort-mode'
@@ -118,6 +128,7 @@ const AUTO_PASTE_KEY = 'pita-auto-paste'
 const PATTERN_MODE_KEY = 'pita-pattern-mode'
 const APP_RULES_KEY = 'pita-app-exclude-rules'
 const HINT_KEY = 'pita-first-hint'
+const SEEN_HINTS_KEY = 'pita-seen-hints'
 const USE_COUNT_KEY = 'pita-use-count'
 
 function loadDisplayPosition(): DisplayPositionMode {
@@ -215,12 +226,24 @@ export default function ClipboardHistory() {
     if (saved === 'plain' || saved === 'regex') return saved
     return localStorage.getItem(PATTERNS_KEY) ? 'regex' : 'plain'
   })
-  // 初回ヒント: 閉じるか、5回使ったら消える段階的開示
-  const [showHint, setShowHint] = useState(
-    () =>
-      localStorage.getItem(HINT_KEY) !== 'done' &&
-      Number(localStorage.getItem(USE_COUNT_KEY) ?? 0) < 5,
+  // 説明表示: 一度見せたら減らし、文脈が変わった時だけ一度出す（任天堂方式）
+  const [seenHints, setSeenHints] = useState<ReadonlySet<HintContext>>(() =>
+    parseSeenHints(
+      localStorage.getItem(SEEN_HINTS_KEY),
+      localStorage.getItem(HINT_KEY) === 'done',
+    ),
   )
+  const [useCount, setUseCount] = useState(() =>
+    Number(localStorage.getItem(USE_COUNT_KEY) ?? 0),
+  )
+  const closeHint = (context: HintContext) => {
+    setSeenHints((prev) => {
+      const next = markHintSeen(prev, context)
+      localStorage.setItem(SEEN_HINTS_KEY, serializeSeenHints(next))
+      if (context === 'first') localStorage.setItem(HINT_KEY, 'done')
+      return next
+    })
+  }
   const [discardArmed, setDiscardArmed] = useState(false)
   // 自動起動（Windows版のみ）。null は未取得で、その間トグルは無効。
   const [autostart, setAutostart] = useState<boolean | null>(null)
@@ -793,7 +816,7 @@ export default function ClipboardHistory() {
     setCursor(0)
     const uses = Number(localStorage.getItem(USE_COUNT_KEY) ?? 0) + 1
     localStorage.setItem(USE_COUNT_KEY, String(uses))
-    if (uses >= 5) setShowHint(false)
+    setUseCount(uses)
     setItems((prev) =>
       item.kind === 'image' && item.imageDataUrl
         ? addImageToHistory(prev, {
@@ -1537,10 +1560,19 @@ export default function ClipboardHistory() {
 
   const emptyMessage =
     sortMode === 'snippets' && pinnedCount === 0
-      ? '定型文はまだありません。「＋ 定型文を追加」かCSV取り込み、履歴の行で Ctrl+P か ★ を押すと作れます。'
+      ? '定型文はまだありません。「＋ 定型文を追加」かCSV取り込み、履歴の行で Ctrl+P かピン留めボタンを押すと作れます。'
       : items.length === 0
         ? 'コピーすると、ここに溜まります。'
         : null
+
+  const hintContext = activeHintContext({
+    queueActive: queue !== null,
+    snippetsView: sortMode === 'snippets',
+    seen: seenHints,
+    useCount,
+  })
+  // フッタのキー説明も学習期間だけ。覚えたら常時表示しない
+  const showFooterHints = shouldShowHint('first', seenHints, useCount)
 
   return (
     <main
@@ -1552,7 +1584,7 @@ export default function ClipboardHistory() {
     >
       <h1 className="visually-hidden">pita クリップボード履歴</h1>
       <header className="search-bar">
-        <span className="search-icon" aria-hidden="true">⌕</span>
+        <span className="search-icon" aria-hidden="true"><SearchIcon /></span>
         <input
           ref={searchRef}
           className="history-search"
@@ -1589,18 +1621,15 @@ export default function ClipboardHistory() {
         </span>
       </header>
 
-      {showHint && (
+      {hintContext && (
         <div className="first-hint">
-          <span>
-            タイプで検索 · ↑↓+Enterで貼る · ⚙（Ctrl+,）にキー一覧
-          </span>
+          <span>{HINT_TEXTS[hintContext]}</span>
           <button
             type="button"
             className="first-hint-close"
             aria-label="ヒントを閉じる"
             onClick={() => {
-              localStorage.setItem(HINT_KEY, 'done')
-              setShowHint(false)
+              closeHint(hintContext)
               searchRef.current?.focus()
             }}
           >
@@ -1644,31 +1673,33 @@ export default function ClipboardHistory() {
             >
               貼る ({isTauri() ? 'Ctrl+V' : 'Enter'})
             </button>
-            <button
-              type="button"
-              className="queue-button"
-              onClick={undoQueue}
-              disabled={queue.index === 0}
-              title="キューの位置を1件戻す（Ctrl+Shift+Z。貼り付け先の文字は消えません）"
-            >
-              1件戻す
-            </button>
-            <button
-              type="button"
-              className="queue-button"
-              onClick={() => void joinQueue()}
-              disabled={fifoRemaining(queue) === 0}
-              title="残りを改行連結して一度に貼ります"
-            >
-              連結
-            </button>
+            {queue.index > 0 && (
+              <button
+                type="button"
+                className="queue-button"
+                onClick={undoQueue}
+                title="キューの位置を1件戻す（Ctrl+Shift+Z。貼り付け先の文字は消えません）"
+              >
+                1件戻す
+              </button>
+            )}
+            {fifoRemaining(queue) >= 2 && (
+              <button
+                type="button"
+                className="queue-button"
+                onClick={() => void joinQueue()}
+                title="残りを改行連結して一度に貼ります"
+              >
+                残りを連結
+              </button>
+            )}
             <button
               type="button"
               className="queue-button"
               onClick={() => endQueue('FIFO/LIFOを終了しました')}
               title="モードを終了します（Esc）"
             >
-              終了
+              {queue.mode.toUpperCase()}を終了
             </button>
           </div>
           {queue.items.length > 0 && (
@@ -2048,7 +2079,7 @@ export default function ClipboardHistory() {
               <div><dt>Ctrl+,</dt><dd>設定の開閉</dd></div>
               <div><dt>Tab</dt><dd>新しい順 / よく使う順 / 定型文</dd></div>
               <div><dt>Ctrl+P</dt><dd>定型文にピン留め</dd></div>
-              <div><dt>✎ / 定型文ビュー</dt><dd>定型文の追加・編集・CSV入出力</dd></div>
+              <div><dt>編集ボタン / 定型文ビュー</dt><dd>定型文の追加・編集・CSV入出力</dd></div>
               <div><dt>Delete</dt><dd>行を削除（検索が空のとき）・Ctrl+Zで元に戻す</dd></div>
               <div><dt>Ctrl+Shift+X</dt><dd>監視の一時停止</dd></div>
               <div><dt>Ctrl+Shift+F / L</dt><dd>FIFO/LIFO開始（コピーで集める）</dd></div>
@@ -2073,9 +2104,11 @@ export default function ClipboardHistory() {
           >
             CSV取り込み
           </button>
-          <button type="button" className="queue-button" onClick={exportCsv}>
-            CSV書き出し
-          </button>
+          {pinnedCount > 0 && (
+            <button type="button" className="queue-button" onClick={exportCsv}>
+              CSV書き出し
+            </button>
+          )}
           <input
             ref={csvInputRef}
             type="file"
@@ -2137,10 +2170,10 @@ export default function ClipboardHistory() {
           </p>
           <div className="snippet-editor-row">
             <button type="button" className="snippet-save" onClick={saveEditing}>
-              {editingId === 'new' ? '追加する' : '保存'}
+              {editingId === 'new' ? '定型文を追加' : '定型文を保存'}
             </button>
             <button type="button" className="snippet-cancel" onClick={closeEditor}>
-              やめる
+              編集をやめる
             </button>
             {editingId !== 'new' && (
               <button
@@ -2149,7 +2182,7 @@ export default function ClipboardHistory() {
                 onClick={deleteEditing}
                 title="この定型文を削除します（元に戻せます）"
               >
-                削除
+                定型文を削除
               </button>
             )}
           </div>
@@ -2255,6 +2288,11 @@ export default function ClipboardHistory() {
                   )}
                 </span>
                 <span className="item-meta">
+                  {item.pinned && (
+                    <span className="pinned-mark" title="定型文" aria-hidden="true">
+                      <StarIcon filled />
+                    </span>
+                  )}
                   {lines > 1 && <span>{lines}行</span>}
                   <span>{formatRelativeTime(item.copiedAt, now)}</span>
                   {item.useCount > 1 && <span title={`${item.useCount}回使用`}>×{item.useCount}</span>}
@@ -2308,7 +2346,7 @@ export default function ClipboardHistory() {
                       searchRef.current?.focus()
                     }}
                   >
-                    {item.pinned ? '★' : '☆'}
+                    <StarIcon filled={item.pinned ?? false} />
                   </button>
                   <button
                     type="button"
@@ -2321,7 +2359,7 @@ export default function ClipboardHistory() {
                       startEditing(item)
                     }}
                   >
-                    ✎
+                    <EditIcon />
                   </button>
                   <button
                     type="button"
@@ -2449,12 +2487,14 @@ export default function ClipboardHistory() {
             {paused ? '監視停止中' : '貼り付けで追加'}
           </span>
         )}
-        <span
-          className="status-hints"
-          title="↑↓ 選択 · Enter 貼り付け · Alt+Enter コピーのみ · Alt+数字/文字 即選択 · Ctrl/Shift+クリック まとめ選択 · Tab 並び替え · Esc 閉じる"
-        >
-          {autoPasteDefault ? 'Enter 貼る' : 'Enter コピー'} · Alt+キー 即選択
-        </span>
+        {showFooterHints && (
+          <span
+            className="status-hints"
+            title="↑↓ 選択 · Enter 貼り付け · Alt+Enter コピーのみ · Alt+数字/文字 即選択 · Ctrl/Shift+クリック まとめ選択 · Tab 並び替え · Esc 閉じる"
+          >
+            {autoPasteDefault ? 'Enter 貼る' : 'Enter コピー'} · Alt+キー 即選択
+          </span>
+        )}
         <button
           type="button"
           className="status-settings"
@@ -2470,7 +2510,7 @@ export default function ClipboardHistory() {
           aria-keyshortcuts="Control+,"
           title="除外と監視の設定 (Ctrl+,)"
         >
-          ⚙
+          設定
         </button>
       </footer>
       <div className="visually-hidden" role="status" aria-live="polite">
