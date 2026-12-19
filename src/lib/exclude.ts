@@ -1,12 +1,12 @@
 /**
  * 除外ルール: パスワード等を履歴に残さないための既定判定。
  *
- * 土台は CopyQ の「secret 形式の既定無視」。ただし Tauri の
- * clipboard-manager プラグインは Windows の
- * ExcludeClipboardContentFromMonitorProcessing 等の形式情報を
- * 渡してくれないため、ここでは文字列側のヒューリスティックで守る。
- * 形式ベースの無視は Rust 側でクリップボード形式を読めるように
- * なった時点で追加する（docs/comparison.md ロードマップ参照）。
+ * 土台は CopyQ の「secret 形式の既定無視」。形式ベースの無視
+ * （ExcludeClipboardContentFromMonitorProcessing /
+ * CanIncludeInClipboardHistory=0 等）は Rust 側
+ * （src-tauri/src/clipboard_secret.rs）が内容を読む前に行う。
+ * ここは、secret 形式を付けないアプリから平文で入る分への
+ * 文字列側のヒューリスティックという第二の防壁。
  *
  * 方針: 誤って通常のテキストを捨てないこと（偽陽性）を、
  * 秘密を1件拾い損ねることより重く見る。判定は保守的にする。

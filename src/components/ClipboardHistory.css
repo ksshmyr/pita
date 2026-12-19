@@ -138,6 +138,36 @@
   font-size: 12.5px;
 }
 
+/* アプリ / ウィンドウ単位の除外ルール行 */
+.app-exclude-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.app-exclude-kind {
+  border: 1px solid var(--pita-border);
+  border-radius: 6px;
+  background: var(--pita-bg);
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 7px 4px;
+}
+.app-exclude-pattern {
+  flex: 1;
+  min-width: 0;
+}
+.app-exclude-remove {
+  border: 1px solid var(--pita-border);
+  border-radius: 6px;
+  background: var(--pita-bg);
+  color: inherit;
+  font: inherit;
+  min-width: 30px;
+  min-height: 30px;
+  cursor: pointer;
+}
+
 /* 定型文ビューの操作バー */
 .snippet-actions {
   display: flex;
@@ -185,6 +215,13 @@
   line-height: 1.6;
   padding: 8px 10px;
   resize: vertical;
+}
+.snippet-macro-help {
+  margin: 0;
+  color: var(--pita-muted);
+  font-family: var(--pita-mono);
+  font-size: 12px;
+  line-height: 1.6;
 }
 .snippet-delete {
   margin-left: auto;
@@ -1177,3 +1214,38 @@ input:focus-visible {
 .snippet-actions { padding: 5px 10px; }
 .snippet-add, .snippet-save { padding: 5px 12px; }
 .settings-panel { padding: 9px 10px; gap: 6px; }
+
+/* 設定: 呼び出しキー */
+.hotkey-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.hotkey-kbd {
+  font-family: var(--pita-mono);
+  font-size: 12.5px;
+  border: 1px solid var(--pita-border);
+  border-radius: 6px;
+  background: var(--pita-bg);
+  padding: 4px 10px;
+  min-width: 110px;
+  text-align: center;
+}
+.hotkey-interval {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.hotkey-interval input[type='range'] {
+  flex: 1;
+  min-width: 0;
+}
+.hotkey-interval-value {
+  font-family: var(--pita-mono);
+  font-size: 12.5px;
+  min-width: 52px;
+  text-align: right;
+}

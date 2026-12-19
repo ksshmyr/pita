@@ -118,6 +118,8 @@ export function queueFromLines(
     text: line,
     copiedAt: item.copiedAt,
     useCount: 1,
+    // 定型文の行は定型文のまま（貼る時にマクロ展開するため）
+    ...(item.pinned ? { pinned: true } : {}),
   }))
   return { items: mode === 'fifo' ? items : items.reverse(), index: 0, mode }
 }

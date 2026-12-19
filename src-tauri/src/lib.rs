@@ -1,7 +1,14 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
-use tauri::{LogicalSize, Manager, PhysicalPosition};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+/// Windows secret形式（ExcludeClipboardContentFromMonitorProcessing等）の判定。
+/// 内容を読む前に形式だけで捨てるための土台。
+mod clipboard_secret;
 
 /// 表示位置モード（Dittoの3択）。フロントの設定から set_display_position で届く。
 /// 0 = カーソル近く（既定）, 1 = 画面中央, 2 = 前回位置
@@ -13,6 +20,72 @@ static LAST_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 static FIFO_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// モード表示（小さく・フォーカスを奪わない・クリック透過）で出ているか。
 static FIFO_INDICATOR: AtomicBool = AtomicBool::new(false);
+
+/// Ctrl 2回押しの設定。フロントの設定から set_double_ctrl で届く。
+/// フック（double_ctrl）は押下のたびに読むので、再起動なしで効く。
+static DOUBLE_CTRL_ENABLED: AtomicBool = AtomicBool::new(true);
+static DOUBLE_CTRL_INTERVAL_MS: AtomicU64 = AtomicU64::new(400);
+const DOUBLE_CTRL_INTERVAL_MIN_MS: u64 = 150;
+const DOUBLE_CTRL_INTERVAL_MAX_MS: u64 = 1000;
+
+/// 呼び出しキー（global-shortcut、既定 Ctrl+Shift+V）の登録状態。
+/// - shortcut: 現在の設定（登録できていなくても保持する）
+/// - registered: OSに登録済みか（競合で失敗したら false のまま）
+/// - suspended: キー入力キャプチャのため一時的に外しているか
+struct SummonHotkeyState {
+  shortcut: Option<Shortcut>,
+  registered: bool,
+  suspended: bool,
+}
+
+static SUMMON_HOTKEY: Mutex<SummonHotkeyState> = Mutex::new(SummonHotkeyState {
+  shortcut: None,
+  registered: false,
+  suspended: false,
+});
+
+/// 監視の一時停止中か。真実の源はフロントの paused 状態
+/// （localStorage に保存され、起動時と変更時に set_paused で届く）。
+/// ここではトレイのツールチップとメニュー文言の表示にだけ使う。
+/// トレイから切り替えたときは "pause-changed" イベントでフロントへ
+/// 知らせ、フロントが set_paused で戻すことで両者が一致する
+/// （set_paused 自体はイベントを出さないので往復ループにはならない）。
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+const TRAY_ID: &str = "main-tray";
+const TRAY_SHOW_ID: &str = "tray-show";
+const TRAY_TOGGLE_PAUSE_ID: &str = "tray-toggle-pause";
+const TRAY_QUIT_ID: &str = "tray-quit";
+
+/// 一時停止メニュー項目。文言を状態に合わせて書き換えるため保持する。
+static PAUSE_MENU_ITEM: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
+
+fn tray_tooltip(paused: bool) -> &'static str {
+  if paused {
+    "pita（一時停止中：コピーは記録されません）"
+  } else {
+    "pita（監視中）"
+  }
+}
+
+fn pause_menu_text(paused: bool) -> &'static str {
+  if paused {
+    "監視を再開する"
+  } else {
+    "監視を一時停止する"
+  }
+}
+
+/// PAUSED の現在値をトレイのツールチップとメニュー文言へ反映する。
+fn refresh_tray_state(app: &tauri::AppHandle) {
+  let paused = PAUSED.load(Ordering::SeqCst);
+  if let Some(tray) = app.tray_by_id(TRAY_ID) {
+    let _ = tray.set_tooltip(Some(tray_tooltip(paused)));
+  }
+  if let Some(item) = PAUSE_MENU_ITEM.get() {
+    let _ = item.set_text(pause_menu_text(paused));
+  }
+}
 
 fn remember_position(window: &tauri::WebviewWindow) {
   if let Ok(pos) = window.outer_position() {
@@ -147,16 +220,291 @@ fn set_display_position(mode: String) {
   DISPLAY_MODE.store(value, Ordering::SeqCst);
 }
 
-/// 前回位置を記録してから隠す（フロントの hideWindow から呼ばれる）。
-/// FIFO/LIFOモード中は隠さずモード表示へ戻る。
+/// Ctrl 2回押しの有効/無効と間隔。間隔は150〜1000msに丸める
+/// （フロント側 src/lib/hotkey.ts と同じ範囲）。
 #[tauri::command]
-fn hide_window(window: tauri::WebviewWindow) {
-  if FIFO_ACTIVE.load(Ordering::SeqCst) {
-    show_fifo_indicator(&window);
+fn set_double_ctrl(enabled: bool, interval_ms: u64) {
+  DOUBLE_CTRL_ENABLED.store(enabled, Ordering::SeqCst);
+  DOUBLE_CTRL_INTERVAL_MS.store(
+    interval_ms.clamp(DOUBLE_CTRL_INTERVAL_MIN_MS, DOUBLE_CTRL_INTERVAL_MAX_MS),
+    Ordering::SeqCst,
+  );
+}
+
+/// 呼び出しキーの検証。フロント側 src/lib/hotkey.ts の normalizeHotkey と
+/// 同じ規則（保存値が壊れていても内部キーを奪わないための二重チェック）。
+/// 規則を変えるときは両方を揃えること。
+fn parse_summon_hotkey(accelerator: &str) -> Result<Shortcut, String> {
+  let shortcut =
+    Shortcut::from_str(accelerator).map_err(|e| format!("キーを読めません: {e}"))?;
+  let key_allowed = matches!(
+    shortcut.key,
+    Code::KeyA
+      | Code::KeyB
+      | Code::KeyC
+      | Code::KeyD
+      | Code::KeyE
+      | Code::KeyF
+      | Code::KeyG
+      | Code::KeyH
+      | Code::KeyI
+      | Code::KeyJ
+      | Code::KeyK
+      | Code::KeyL
+      | Code::KeyM
+      | Code::KeyN
+      | Code::KeyO
+      | Code::KeyP
+      | Code::KeyQ
+      | Code::KeyR
+      | Code::KeyS
+      | Code::KeyT
+      | Code::KeyU
+      | Code::KeyV
+      | Code::KeyW
+      | Code::KeyX
+      | Code::KeyY
+      | Code::KeyZ
+      | Code::Digit0
+      | Code::Digit1
+      | Code::Digit2
+      | Code::Digit3
+      | Code::Digit4
+      | Code::Digit5
+      | Code::Digit6
+      | Code::Digit7
+      | Code::Digit8
+      | Code::Digit9
+      | Code::F1
+      | Code::F2
+      | Code::F3
+      | Code::F4
+      | Code::F5
+      | Code::F6
+      | Code::F7
+      | Code::F8
+      | Code::F9
+      | Code::F10
+      | Code::F11
+      | Code::F12
+      | Code::Space
+      | Code::Comma
+      | Code::Period
+      | Code::Slash
+      | Code::Semicolon
+      | Code::Quote
+      | Code::BracketLeft
+      | Code::BracketRight
+      | Code::Minus
+      | Code::Equal
+      | Code::Backslash
+      | Code::Backquote
+      | Code::ArrowUp
+      | Code::ArrowDown
+      | Code::ArrowLeft
+      | Code::ArrowRight
+      | Code::Home
+      | Code::End
+      | Code::PageUp
+      | Code::PageDown
+      | Code::Insert
+      | Code::Delete
+  );
+  if !key_allowed {
+    return Err("このキーは呼び出しキーに使えません".to_string());
+  }
+  // pita内部で使う組み合わせ（RESERVED_HOTKEYS と同じ）
+  let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
+  let reserved = (shortcut.mods == ctrl_shift
+    && matches!(
+      shortcut.key,
+      Code::KeyX | Code::KeyF | Code::KeyL | Code::KeyZ
+    ))
+    || (shortcut.mods == Modifiers::CONTROL
+      && matches!(
+        shortcut.key,
+        Code::KeyV | Code::Comma | Code::KeyP | Code::Space | Code::KeyZ
+      ));
+  if reserved {
+    return Err("pita内部で使っているキーのため、呼び出しキーにできません".to_string());
+  }
+  let modifier_count = [
+    Modifiers::CONTROL,
+    Modifiers::ALT,
+    Modifiers::SHIFT,
+    Modifiers::SUPER,
+  ]
+  .iter()
+  .filter(|m| shortcut.mods.contains(**m))
+  .count();
+  let is_function_key = matches!(
+    shortcut.key,
+    Code::F1
+      | Code::F2
+      | Code::F3
+      | Code::F4
+      | Code::F5
+      | Code::F6
+      | Code::F7
+      | Code::F8
+      | Code::F9
+      | Code::F10
+      | Code::F11
+      | Code::F12
+  );
+  let single_non_shift =
+    modifier_count == 1 && !shortcut.mods.contains(Modifiers::SHIFT);
+  if modifier_count < 2 && !(single_non_shift && is_function_key) {
+    return Err(
+      "修飾キーを2つ以上組み合わせてください（F1〜F12 のときだけ1つでも可）"
+        .to_string(),
+    );
+  }
+  Ok(shortcut)
+}
+
+fn register_summon(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), String> {
+  let handle = app.clone();
+  app
+    .global_shortcut()
+    .on_shortcut(shortcut, move |_app, _shortcut, event| {
+      if event.state() == ShortcutState::Pressed {
+        toggle_main_window(&handle);
+      }
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn unregister_summon(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), String> {
+  app
+    .global_shortcut()
+    .unregister(shortcut)
+    .map_err(|e| e.to_string())
+}
+
+/// 呼び出しキーを変更する。登録に失敗したら旧キーを残したままエラーを返す
+/// （フロントは旧設定のままエラー表示する）。
+/// global-shortcut の登録はメインスレッドへ dispatch して待つため、
+/// コマンドは async にしてメインスレッドを塞がない。
+#[tauri::command]
+async fn set_summon_hotkey(app: tauri::AppHandle, accelerator: String) -> Result<(), String> {
+  let next = parse_summon_hotkey(&accelerator)?;
+  let mut state = SUMMON_HOTKEY
+    .lock()
+    .map_err(|_| "呼び出しキーの状態を読めません".to_string())?;
+  if state.shortcut == Some(next) && state.registered && !state.suspended {
+    return Ok(());
+  }
+  if state.suspended {
+    // キャプチャ中: 旧キーは外れている。先に新キーを試し、
+    // 失敗したら旧キーを登録し直して元に戻す。
+    match register_summon(&app, next) {
+      Ok(()) => {
+        state.shortcut = Some(next);
+        state.registered = true;
+        state.suspended = false;
+        Ok(())
+      }
+      Err(error) => {
+        let mut restored = false;
+        if let Some(previous) = state.shortcut {
+          restored = register_summon(&app, previous).is_ok();
+        }
+        state.registered = restored;
+        state.suspended = false;
+        if restored {
+          Err(error)
+        } else {
+          Err(format!(
+            "{error}（元のキーも登録し直せませんでした。Ctrl 2回押しで呼び出せます）"
+          ))
+        }
+      }
+    }
   } else {
-    remember_position(&window);
+    // 通常時: 新キーを先に登録し、成功してから旧キーを外す。
+    // 競合で失敗しても旧キーはそのまま使える。
+    register_summon(&app, next)?;
+    if state.registered {
+      if let Some(previous) = state.shortcut {
+        if previous != next {
+          if let Err(error) = unregister_summon(&app, previous) {
+            // 両方効いてしまう状態を避けるため、新キーを外して失敗にする
+            let _ = unregister_summon(&app, next);
+            return Err(format!("元のキーを外せませんでした: {error}"));
+          }
+        }
+      }
+    }
+    state.shortcut = Some(next);
+    state.registered = true;
+    Ok(())
+  }
+}
+
+/// キー入力キャプチャの開始/終了。開始で現在の呼び出しキーを一時的に外し
+/// （押した瞬間にウィンドウが閉じるのを防ぐ）、終了（取消）で登録し直す。
+/// 新キーの確定は set_summon_hotkey が一時停止状態を引き継ぐ。
+#[tauri::command]
+async fn set_summon_hotkey_capture(
+  app: tauri::AppHandle,
+  capturing: bool,
+) -> Result<(), String> {
+  let mut state = SUMMON_HOTKEY
+    .lock()
+    .map_err(|_| "呼び出しキーの状態を読めません".to_string())?;
+  if capturing {
+    if state.suspended {
+      return Ok(());
+    }
+    if state.registered {
+      if let Some(current) = state.shortcut {
+        unregister_summon(&app, current)?;
+      }
+      state.registered = false;
+    }
+    state.suspended = true;
+    Ok(())
+  } else {
+    if !state.suspended {
+      return Ok(());
+    }
+    state.suspended = false;
+    if !state.registered {
+      if let Some(current) = state.shortcut {
+        register_summon(&app, current)?;
+        state.registered = true;
+      }
+    }
+    Ok(())
+  }
+}
+
+/// 前回位置を記録してから隠す。FIFO/LIFOモード中は隠さず
+/// モード表示へ戻る。フロントの hideWindow と、ウィンドウの
+/// ×ボタン（CloseRequested）の両方から使う。常駐アプリなので
+/// ×では終了せず、終了はトレイメニューの「終了」からのみ。
+fn hide_main_window(window: &tauri::WebviewWindow) {
+  if FIFO_ACTIVE.load(Ordering::SeqCst) {
+    show_fifo_indicator(window);
+  } else {
+    remember_position(window);
     let _ = window.hide();
   }
+}
+
+#[tauri::command]
+fn hide_window(window: tauri::WebviewWindow) {
+  hide_main_window(&window);
+}
+
+/// フロントの paused 状態をトレイ表示へ同期する（起動時＋変更時）。
+/// ここではイベントを返さない（トレイ発の変更は pause-changed で
+/// フロントへ行き、フロントがこのコマンドで戻す）。
+#[tauri::command]
+fn set_paused(app: tauri::AppHandle, paused: bool) {
+  PAUSED.store(paused, Ordering::SeqCst);
+  refresh_tray_state(&app);
 }
 
 /// FIFO/LIFOモードの開始・終了。開始でモード表示になり、
@@ -255,6 +603,15 @@ mod dpapi {
   }
 }
 
+/// 現在のクリップボードが secret 形式か（内容は読まない）。
+/// リスナーがイベント自体を止めるのが主だが、起動直後の1回や
+/// ポーリングフォールバックでも、フロントが内容を読む前に判定できるよう
+/// コマンドでも公開する。Windows以外は形式が無いので常に false。
+#[tauri::command]
+fn clipboard_is_secret() -> bool {
+  clipboard_secret::current_clipboard_is_secret()
+}
+
 #[tauri::command]
 fn encrypt_history(plaintext: String) -> Result<Vec<u8>, String> {
   #[cfg(target_os = "windows")]
@@ -338,7 +695,7 @@ mod windows_input {
 /// Ctrl 2回押し（クリボー式）の検出と、FIFO/LIFOモード中の
 /// Ctrl+V 横取り。Windows専用の低レベルキーボードフック。
 /// 他のキーが間に押されたら2回押し判定をリセットし、誤爆を防ぐ。
-/// Ctrl+Shift+V も代替として残す。
+/// 代替の呼び出しキー（既定 Ctrl+Shift+V、設定で変更可）も残す。
 /// 横取りはモード中だけ。pita自身がフォーカス中（キュー編集中）は
 /// 素通しし、合成入力（自分が送ったCtrl+V）も素通しする。
 #[cfg(target_os = "windows")]
@@ -361,8 +718,8 @@ mod double_ctrl {
   const VK_V: u32 = 0x56;
   const VK_Z: u32 = 0x5A;
 
-  /// 2回押しとみなす間隔（ミリ秒）
-  const DOUBLE_PRESS_MS: u64 = 400;
+  // 2回押しの有効/無効と間隔は設定（set_double_ctrl）で変わる。
+  // super::DOUBLE_CTRL_ENABLED / DOUBLE_CTRL_INTERVAL_MS を押下ごとに読む。
 
   static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
   static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
@@ -451,9 +808,14 @@ mod double_ctrl {
       if is_ctrl && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         // キーリピート（押しっぱなし）は無視する
         if !CTRL_DOWN.swap(true, Ordering::SeqCst) {
+          if !super::DOUBLE_CTRL_ENABLED.load(Ordering::SeqCst) {
+            // 無効化中は判定しない（FIFO横取りはこのフックで続ける）
+            PENDING.store(false, Ordering::SeqCst);
+          } else {
           let now = unsafe { GetTickCount64() };
           let last = LAST_CTRL_PRESS.load(Ordering::SeqCst);
-          if PENDING.load(Ordering::SeqCst) && now.saturating_sub(last) <= DOUBLE_PRESS_MS {
+          let interval_ms = super::DOUBLE_CTRL_INTERVAL_MS.load(Ordering::SeqCst);
+          if PENDING.load(Ordering::SeqCst) && now.saturating_sub(last) <= interval_ms {
             PENDING.store(false, Ordering::SeqCst);
             LAST_CTRL_PRESS.store(0, Ordering::SeqCst);
             if let Some(app) = APP.get() {
@@ -462,6 +824,7 @@ mod double_ctrl {
           } else {
             PENDING.store(true, Ordering::SeqCst);
             LAST_CTRL_PRESS.store(now, Ordering::SeqCst);
+          }
           }
         }
       } else if is_ctrl && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
@@ -498,25 +861,134 @@ mod double_ctrl {
 /// クリップボード変化のイベント通知（WM_CLIPBOARDUPDATE）。
 /// メッセージ専用ウィンドウを AddClipboardFormatListener に登録し、
 /// 変化した瞬間だけフロントへ "clipboard-changed" を送る。
+/// payload にはコピー元（実行ファイル名・ウィンドウタイトル）を付け、
+/// アプリ / ウィンドウ単位の除外判定はフロント側が行う。
 /// 旧来の500msポーリングと違い、変化がない間は何もしない。
-/// 読み取り・除外ルール・反響除外はフロント側の既存処理が担当する。
+/// secret形式（clipboard_secret）のときはイベント自体を送らず、
+/// フロントに内容を読ませない。それ以外の読み取り・除外ルール・
+/// 反響除外はフロント側の既存処理が担当する。
 #[cfg(target_os = "windows")]
 mod clipboard_listener {
   use std::sync::OnceLock;
   use tauri::Emitter;
-  use windows::core::w;
-  use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+  use windows::core::{w, PWSTR};
+  use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
   use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
   };
   use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+  use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+  };
   use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_DESTROY, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetWindowTextW, GetWindowThreadProcessId, PostQuitMessage, RegisterClassExW,
+    TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
+    WM_DESTROY, WNDCLASSEXW,
   };
 
   static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+  /// "clipboard-changed" の payload。フロントの ClipboardSource と対応する。
+  /// 取得できない項目は null（フロント側で source 不明として素通しする）。
+  #[derive(Clone, serde::Serialize)]
+  struct ClipboardSource {
+    #[serde(rename = "processName")]
+    process_name: Option<String>,
+    #[serde(rename = "windowTitle")]
+    window_title: Option<String>,
+  }
+
+  fn window_title(hwnd: HWND) -> Option<String> {
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+      return None;
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize])
+      .trim()
+      .to_string();
+    if title.is_empty() {
+      None
+    } else {
+      Some(title)
+    }
+  }
+
+  fn process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+      GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+  }
+
+  /// ウィンドウの所有プロセスの実行ファイル名（パスは除く）。
+  /// 権限不足（管理者権限のアプリ等）では None になり、その項目だけ素通しする。
+  fn process_name(hwnd: HWND) -> Option<String> {
+    let pid = process_id(hwnd);
+    if pid == 0 {
+      return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = vec![0u16; 1024];
+    let mut size = buf.len() as u32;
+    let result = unsafe {
+      QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut size,
+      )
+    };
+    unsafe {
+      let _ = CloseHandle(handle);
+    }
+    result.ok()?;
+    let path = String::from_utf16_lossy(&buf[..size as usize]);
+    let name = path
+      .rsplit(['\\', '/'])
+      .next()
+      .unwrap_or(&path)
+      .trim()
+      .to_string();
+    if name.is_empty() {
+      None
+    } else {
+      Some(name)
+    }
+  }
+
+  /// コピー元の取得。実際にクリップボードへ書いたウィンドウ
+  /// （GetClipboardOwner）を第一候補とし、所有者がいない場合
+  /// （遅延レンダリング・所有者終了後等）はフォアグラウンドで代替する。
+  /// 所有者ウィンドウは非表示ヘルパーでタイトルが空のことがあるため、
+  /// 空なら同一プロセスのフォアグラウンドのタイトルで補う。
+  fn clipboard_source() -> ClipboardSource {
+    let foreground = unsafe { GetForegroundWindow() };
+    let owner = unsafe { GetClipboardOwner() }
+      .ok()
+      .filter(|hwnd| !hwnd.0.is_null());
+    let hwnd = owner.unwrap_or(foreground);
+    if hwnd.0.is_null() {
+      return ClipboardSource {
+        process_name: None,
+        window_title: None,
+      };
+    }
+    let mut title = window_title(hwnd);
+    if title.is_none() && !foreground.0.is_null() && foreground != hwnd {
+      let pid = process_id(hwnd);
+      if pid != 0 && pid == process_id(foreground) {
+        title = window_title(foreground);
+      }
+    }
+    ClipboardSource {
+      process_name: process_name(hwnd),
+      window_title: title,
+    }
+  }
 
   unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -526,8 +998,13 @@ mod clipboard_listener {
   ) -> LRESULT {
     match msg {
       WM_CLIPBOARDUPDATE => {
-        if let Some(app) = APP.get() {
-          let _ = app.emit("clipboard-changed", ());
+        // secret形式は内容を読む前に形式で捨てる。イベントを送らなければ
+        // フロントは読みに行かず、履歴にもFIFOキューにも入らない。
+        if !super::clipboard_secret::current_clipboard_is_secret() {
+          if let Some(app) = APP.get() {
+            // コピー元は変化の瞬間にしか分からないため、ここで取得して付ける
+            let _ = app.emit("clipboard-changed", clipboard_source());
+          }
         }
         LRESULT(0)
       }
@@ -599,6 +1076,12 @@ pub fn run() {
     // フォールバックする。
     .plugin(tauri_plugin_updater::Builder::new().build())
     .plugin(tauri_plugin_process::init())
+    // 自動起動。ONのときは --autostart 付きで登録され、setup で
+    // ウィンドウを出さずトレイ常駐のまま始まる（下記 setup 参照）。
+    .plugin(tauri_plugin_autostart::init(
+      tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+      Some(vec!["--autostart"]),
+    ))
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
     .plugin(tauri_plugin_clipboard_manager::init())
     .invoke_handler(tauri::generate_handler![
@@ -607,9 +1090,28 @@ pub fn run() {
       set_display_position,
       set_fifo_mode,
       fifo_paste_now,
+      clipboard_is_secret,
       encrypt_history,
-      decrypt_history
+      decrypt_history,
+      set_double_ctrl,
+      set_summon_hotkey,
+      set_summon_hotkey_capture,
+      set_paused
     ])
+    // ×ボタンでは終了せず隠れて常駐する。終了はトレイメニューのみ。
+    // app.exit() はこのイベントを通らないので、終了は妨げられない。
+    .on_window_event(|window, event| {
+      if window.label() == "main" {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+          api.prevent_close();
+          if let Some(main) = window.app_handle().get_webview_window("main") {
+            hide_main_window(&main);
+          } else {
+            let _ = window.hide();
+          }
+        }
+      }
+    })
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -620,7 +1122,9 @@ pub fn run() {
       }
 
       // 呼び出し: Ctrl 2回押し（Windows低レベルフック）が主、
-      // Ctrl+Shift+V を代替として残す。
+      // 代替の global-shortcut（既定 Ctrl+Shift+V）は設定で変更できる。
+      // 保存済み設定はフロント起動時に set_summon_hotkey / set_double_ctrl
+      // で届く。それまでは既定値で受ける。
       #[cfg(target_os = "windows")]
       double_ctrl::start(app.handle().clone());
 
@@ -628,13 +1132,75 @@ pub fn run() {
       #[cfg(target_os = "windows")]
       clipboard_listener::start(app.handle().clone());
 
-      let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
-      let handle = app.handle().clone();
-      app.global_shortcut().on_shortcut(shortcut, move |_app, _shortcut, event| {
-        if event.state() == ShortcutState::Pressed {
-          toggle_main_window(&handle);
+      // システムトレイ常駐。右クリックでメニュー
+      // （表示 / 一時停止・再開 / 終了）、左クリックで表示・非表示。
+      // 一時停止中かどうかはツールチップとメニュー文言で分かる。
+      // 初期値は監視中表示で、フロント起動直後の set_paused で
+      // 保存済みの paused 状態に合わせ直される。
+      let show_item = MenuItem::with_id(app, TRAY_SHOW_ID, "表示する", true, None::<&str>)?;
+      let pause_item = MenuItem::with_id(
+        app,
+        TRAY_TOGGLE_PAUSE_ID,
+        pause_menu_text(false),
+        true,
+        None::<&str>,
+      )?;
+      let _ = PAUSE_MENU_ITEM.set(pause_item.clone());
+      let separator = PredefinedMenuItem::separator(app)?;
+      let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, "終了する", true, None::<&str>)?;
+      let tray_menu = Menu::with_items(app, &[&show_item, &pause_item, &separator, &quit_item])?;
+      let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(tray_tooltip(false))
+        .menu(&tray_menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+          TRAY_SHOW_ID => {
+            if let Some(window) = app.get_webview_window("main") {
+              show_full_window(&window);
+            }
+          }
+          TRAY_TOGGLE_PAUSE_ID => {
+            let paused = !PAUSED.load(Ordering::SeqCst);
+            PAUSED.store(paused, Ordering::SeqCst);
+            refresh_tray_state(app);
+            // 真実の源であるフロントの paused 状態へ反映させる。
+            // フロントは set_paused で戻してくる（イベントは出ない）。
+            let _ = app.emit("pause-changed", paused);
+          }
+          TRAY_QUIT_ID => app.exit(0),
+          _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+          if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+          } = event
+          {
+            toggle_main_window(tray.app_handle());
+          }
+        });
+      if let Some(icon) = app.default_window_icon() {
+        tray_builder = tray_builder.icon(icon.clone());
+      }
+      tray_builder.build(app)?;
+
+      // 自動起動で始まったときはウィンドウを出さず常駐だけする。
+      // 手動起動では従来どおりウィンドウが出る。
+      if std::env::args().any(|arg| arg == "--autostart") {
+        if let Some(window) = app.get_webview_window("main") {
+          let _ = window.hide();
         }
-      })?;
+      }
+
+      let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
+      // 既定キーが他アプリと競合していても起動は止めない。
+      // フロントが保存済み設定を適用し直し、失敗すればエラー表示する。
+      let registered = register_summon(app.handle(), shortcut).is_ok();
+      if let Ok(mut state) = SUMMON_HOTKEY.lock() {
+        state.shortcut = Some(shortcut);
+        state.registered = registered;
+      }
 
       Ok(())
     })

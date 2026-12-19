@@ -40,7 +40,7 @@ Ctrl2回押しの他アプリ衝突、migemo導入の煩雑さ。
 | 特徴 | pitaの状態 | 根拠・差分 | 出典 |
 |---|---|---|---|
 | Ctrl2回押しで表示/非表示 | 実装済み（実機未検証） | `src-tauri/src/lib.rs` の低レベルフック（400ms窓）。他アプリ衝突・リモートデスクトップは未検証 | [公式: はじめに](https://chigusa-web.com/en/howto/basic1/) |
-| 任意ホットキーへの変更・間隔調整 | 未実装（入れるべき） | 呼び出しは Ctrl2回押し＋Ctrl+Shift+V 固定。衝突時の逃げ道がない | [公式: 設定のコツ](https://chigusa-web.com/en/apply/advanced1/) |
+| 任意ホットキーへの変更・間隔調整 | 実装済み（実機未検証） | 呼び出しキーはキャプチャ変更＋競合時エラー、Ctrl2回押し間隔150〜1000ms・無効化（2026-12-19） | [公式: 設定のコツ](https://chigusa-web.com/en/apply/advanced1/) |
 | 1キー選択（最大108件、修飾なし） | 部分実装 | Alt+1〜9/a〜z で表示25件まで。タイプ検索と衝突するため Alt 必須にした（UXレビューで維持決定） | `docs/comparison.md`、`docs/ux-review.md` |
 | 自動貼り付け既定ON＋Altで逆転 | 実装済み（実機未検証） | 既定ON、Alt+Enter/Alt+クリックでコピーのみ。設定で既定を反転可。待ち時間90msの妥当性は未検証 | [公式: 2.3.0初期値](https://chigusa-web.com/en/info/clibor-2-3-0/) |
 | 保存10,000件と表示25件の分離 | 実装済み | `src/lib/history.ts` の `MAX_HISTORY=10000` / `DISPLAY_LIMIT=25`、境界テストあり | [公式: 2.3.0初期値](https://chigusa-web.com/en/info/clibor-2-3-0/) |
@@ -49,15 +49,15 @@ Ctrl2回押しの他アプリ衝突、migemo導入の煩雑さ。
 | FIFO/LIFO（Ctrl+Vで1件ずつ、途中編集・連結・1件戻す・改行1行ずつ） | 実装済み（実機未検証） | `src/lib/fifo.ts`＋フックでCtrl+V横取り、Ctrl+Shift+Zで戻す、Esc終了、モード表示小窓。Shift+Insert貼り付けには未対応 | [公式: FIFO/LIFO](https://chigusa-web.com/en/howto/fifo-lifo/) |
 | FIFO中のコピーを履歴にも残す（2.3.0既定ON、重複も保持ON） | 部分実装（意図的な差分） | pitaはユーザー決定で「FIFOだけに残す」。クリボー既定とは逆。設定で選べる形にはなっていない | [公式: 2.3.0初期値](https://chigusa-web.com/en/info/clibor-2-3-0/) |
 | 定型文（グループ・メモ・編集・CSV入出力） | 実装済み | 編集画面、CSV取り込み（UTF-8/Shift_JIS）・書き出し、メモ/グループ検索 | `src/lib/templates.ts`、`e2e/pita.spec.ts` |
-| 定型文マクロ（日時＋オフセット、現在クリップボード差し込み、FIFOデータ） | 未実装（入れるべき） | 要件ではP2後段。grillで「CSVまで、マクロは今回やらない」と決めた経緯あり。判断はユーザー | [公式: 定型文表示と整形](https://chigusa-web.com/en/apply/advanced3/) |
+| 定型文マクロ（日時＋オフセット、現在クリップボード差し込み、FIFOデータ） | 実装済み | `{{date}}`系・`{{clipboard}}`・`{{fifo}}` の狭い範囲（2026-12-19）。macro.test.ts 33件 | [公式: 定型文表示と整形](https://chigusa-web.com/en/apply/advanced3/) |
 | 定型文・グループ個別ホットキー | 未実装（入れるべき） | CSVのホットキー列もなし。衝突管理とセットで検討 | `docs/comparison.md` |
 | 定型文リスト表示形式のカスタマイズ（メモ/ホットキー表示タグ） | 未実装（意図的に切った） | 設定増殖を避ける方針。メモ表示は固定形式で代替 | [公式: 定型文表示と整形](https://chigusa-web.com/en/apply/advanced3/) |
 | テキスト整形（行頭挿入・連番・正規表現置換・自動整形・ホットキー） | 未実装（入れるべき） | 自動整形の強制は対象外決定済み。明示操作の整形は未実装で、3製品すべてにある | [公式: 定型文表示と整形](https://chigusa-web.com/en/apply/advanced3/) |
 | 除外3層（監視停止／監視ウィンドウ／除外リスト正規表現） | 部分実装 | 監視停止（Ctrl+Shift+X）と内容パターン除外（平文部分一致が既定、正規表現も可）はある。ウィンドウ監視（クラス名・タイトル・実行パスで除外/許可のみ）はない | [公式: 自動整形とバックアップ](https://chigusa-web.com/en/apply/advanced5/) |
 | 常に最前面で開いたまま連続貼り付け（タブ二度押し） | 部分実装 | ウィンドウ自体は常時最前面だが、選択しても閉じずに貼り続ける専用モードはない | [公式: 実用例](https://chigusa-web.com/en/apply/how-to/) |
 | ファイル/フォルダコピー時にフルパスを履歴保存 | 未実装（入れるべき） | 任意設定で複数ファイル対応。整形でファイル名だけ抽出する運用も公式にあり | [公式: 実用例](https://chigusa-web.com/en/apply/how-to/) |
-| トレイ常駐（モード別アイコン、右クリックメニュー、再起動・監視停止・ホットキー無効化） | 未実装（入れるべき） | トレイなし。常駐状態・一時停止・FIFO中が画面外から分からない。終了・設定への導線も弱い | [公式: はじめに](https://chigusa-web.com/en/howto/basic1/) |
-| 自動起動をアプリ設定から登録 | 部分実装 | READMEの `shell:startup` 手順のみ。設定画面のトグルはない | [公式: はじめに](https://chigusa-web.com/en/howto/basic1/) |
+| トレイ常駐（モード別アイコン、右クリックメニュー、再起動・監視停止・ホットキー無効化） | 部分実装（実機未検証） | トレイ＋右クリックメニュー＋状態ツールチップ実装（2026-12-19）。モード別アイコン変化はなし | [公式: はじめに](https://chigusa-web.com/en/howto/basic1/) |
+| 自動起動をアプリ設定から登録 | 実装済み（実機未検証） | 設定トグル＋`--autostart`時は常駐のみで開始（2026-12-19） | [公式: はじめに](https://chigusa-web.com/en/howto/basic1/) |
 | 起動パラメータによる外部制御（表示・FIFO・監視・バックアップ・古い履歴削除など約30種） | 未実装（入れるべき） | 既存調査で弱かった点。マウスジェスチャ/AutoHotkey/バッチから操作できる。全面CLIではなく狭い外部制御として再検討の余地 | [公式: 起動パラメータ](https://chigusa-web.com/en/apply/start-param/) |
 | 保存データ暗号化＋起動パスワード | 部分実装 | WindowsはDPAPI暗号化が既定（パスワード不要）。起動パスワードは認知負荷と紛失リスクで不採用決定。Web版は平文で明示 | `src/lib/storage.ts`、`docs/requirements.md` §6 |
 | バックアップ/復元（履歴・定型文・設定込み全バックアップ、世代） | 部分実装 | 手動JSON書き出し/取り込み（マージ、任意パスフレーズ暗号化）はある。設定込み全バックアップ・定期/世代バックアップはない | [公式: 移行ガイド](https://chigusa-web.com/en/migrate/) |
@@ -81,8 +81,8 @@ SQLite保存、ローカルファースト（ログイン・クラウド・テ�
 | 表示位置（カーソル/キャレット近く・中央・前回位置） | 部分実装 | カーソル近く（既定）・中央・前回位置＋作業領域クランプ。キャレット位置はカーソルで代替（要件の逸脱記録あり） | `src/lib/position.ts`、`docs/requirements.md` |
 | テキスト・画像・HTML・RTF・カスタム形式・ファイルの保存 | 部分実装 | テキスト＋画像のみ。HTML/任意形式は対象外決定。ファイルパス保存もなし | [GitHub README](https://github.com/sabrogden/Ditto) |
 | 形式ごとの捕捉選択・除外 | 未実装（意図的に切った） | 形式自体を絞っているため不要。ただしsecret形式の無視は別問題（下記） | `docs/comparison.md` |
-| secret形式（ExcludeClipboardContentFromMonitorProcessing等）で保存しない | 未実装（入れるべき） | Dittoはnightlyで対応追加（強制するかの設定付き）。pitaは文字列ヒューリスティックのみで、形式情報を受け取れていないとコードに明記 | [GitHub Releases](https://github.com/sabrogden/Ditto/releases)、`src/lib/exclude.ts` |
-| プロセス名・対象アプリのInclude/Exclude除外 | 未実装（入れるべき） | 内容パターン除外のみ。パスワードマネージャや業務アプリ単位で止められない | `docs/comparison.md` |
+| secret形式（ExcludeClipboardContentFromMonitorProcessing等）で保存しない | 実装済み（実機未検証） | Rust側で形式判定しイベント自体を止める（2026-12-19）。CanUploadToCloudClipboard=0単独は除外しない | [GitHub Releases](https://github.com/sabrogden/Ditto/releases)、`src/lib/exclude.ts` |
+| プロセス名・対象アプリのInclude/Exclude除外 | 実装済み（実機未検証） | 実行ファイル名・タイトル指定の除外＋設定UI（2026-12-19）。Include（許可のみ）はなし | `docs/comparison.md` |
 | グループ階層（ツリー、グループ間コピー/移動、グループホットキー、アプリ名同名グループ自動オープン） | 部分実装 | 定型文グループのみ。階層・ツリー・グループホットキー・自動オープンはない。Dittoに専用定型文はなくグループ+sticky+ホットキーで代替する設計 | [GitHub Issue #615](https://github.com/sabrogden/Ditto/issues/615) |
 | sticky（上部/下部固定、Never Auto Delete） | 部分実装 | ピン留め＝上位固定＋削除免除のみ。下部sticky・最上部差し替え・削除免除だけの分離はない | `src/lib/history.ts` |
 | 直近N件の位置指定ホットキー／クイックペースト | 部分実装 | ウィンドウ内Alt+キー（25件）のみ。全体ホットキーで直接貼る形はない | [GitHub Wiki](https://github.com/sabrogden/Ditto/wiki) |
@@ -101,7 +101,7 @@ SQLite保存、ローカルファースト（ログイン・クラウド・テ�
 | ChaiScript自動化（コピー時/貼り付け時、キャンセル・変換・振り分け・sticky化） | 未実装（意図的に切った） | ASCIIのみという制約付き。全面スクリプトは概念と衝突するため対象外 | [GitHub Wiki: Scripting](https://github.com/sabrogden/Ditto/wiki/Scripting) |
 | コマンドライン外部制御（/Open /Close /Disconnect /PlainTextPaste /Paste:(id) など） | 未実装（入れるべき） | 既存調査で弱かった点。クリボー起動パラメータと合わせ、狭い外部制御として再検討の余地 | [GitHub Wiki: Command Line Options](https://github.com/sabrogden/Ditto/wiki/Command-Line-Options) |
 | アドイン | 未実装（意図的に切った） | 拡張機構一式は対象外 | [GitHub README](https://github.com/sabrogden/Ditto) |
-| トレイ常駐・自動起動・テーマ/透明度/フォント設定 | 部分実装 | トレイなし、自動起動は手動手順のみ、テーマはOS追随のみ | `docs/comparison.md` |
+| トレイ常駐・自動起動・テーマ/透明度/フォント設定 | 部分実装（実機未検証） | トレイ・自動起動トグル実装（2026-12-19）。テーマはOS追随のみ | `docs/comparison.md` |
 | 配布（インストーラ/ポータブル/Chocolatey/Winget/Store、コード署名） | 部分実装 | MSI/NSIS/ポータブルzipをCIで生成。コード署名・Store・Winget等は未対応で、SmartScreen警告が出る | [GitHub README](https://github.com/sabrogden/Ditto) |
 | ローカルファースト（ログイン・クラウド・テレメトリなし） | 実装済み | 更新確認のGitHub Releases API以外、外部送信なし | `src/lib/update.ts` |
 
@@ -116,7 +116,7 @@ secret形式を既定で黙って無視し、コマンド（自動/メニュー/
 
 | 特徴 | pitaの状態 | 根拠・差分 | 出典 |
 |---|---|---|---|
-| secret形式の既定無視（Windows: ExcludeClipboardContentFromMonitorProcessing / Clipboard Viewer Ignore / CanIncludeInClipboardHistory=0 等） | 未実装（入れるべき） | pita最大の穴。文字列ヒューリスティック（トークン・パスワード形式・6桁コード等）はあるが、形式ベース判定がない。CopyQは無視が既定で、特定ウィンドウだけ許可する上書きもスクリプトで可能 | [公式: Security](https://copyq.readthedocs.io/en/latest/_sources/security.rst.txt) |
+| secret形式の既定無視（Windows: ExcludeClipboardContentFromMonitorProcessing / Clipboard Viewer Ignore / CanIncludeInClipboardHistory=0 等） | 実装済み（実機未検証） | 形式ベース判定をRust直実装（2026-12-19）。特定ウィンドウだけ許可する上書きはない | [公式: Security](https://copyq.readthedocs.io/en/latest/_sources/security.rst.txt) |
 | ウィンドウタイトル/内容/形式マッチの自動除外コマンド | 部分実装 | 内容パターン除外のみ。ウィンドウ単位の除外、順序制御（除外を先に実行して機密を処理させない）はない | [公式: FAQ](https://copyq.readthedocs.io/en/latest/faq.html) |
 | 一時停止（Ctrl+Shift+X） | 実装済み | 同じキーで監視停止、停止中バンド表示＋その場で再開 | `e2e/ux-review.spec.ts` |
 | キーボード完結（マウスなしで全機能へ） | 実装済み | Tab/Shift+Tab、Ctrl+, 設定、F2編集、Ctrl+Spaceまとめ選択、IME変換中Enter誤爆防止、listboxセマンティクス | `docs/ux-review.md` |
@@ -131,7 +131,7 @@ secret形式を既定で黙って無視し、コマンド（自動/メニュー/
 | 任意MIME形式の保存、形式ごとの削除、形式別サイズ上限 | 未実装（意図的に切った） | テキスト＋画像のみ。形式別サイズ上限（既定100MiB、パターン指定可）は既存調査で漏れていた設定だが、形式を絞る現方針では優先度低 | [公式: FAQ](https://copyq.readthedocs.io/en/latest/faq.html) |
 | 全タブ暗号化（14.0.0以降、パスワード＋外部キーストア委譲可） | 部分実装 | pitaはDPAPI既定暗号化で、パスワード入力なしに常時暗号化される点は優位。ただしエクスポートが平文になり得る点はCopyQも同じで、pitaは任意パスフレーズで回避可 | [公式: Password Protection](https://copyq.readthedocs.io/en/latest/password-protection.html) |
 | バックアップ（タブ・設定・コマンドを選択して書き出し、取り込みは上書きせず新規作成） | 部分実装 | 履歴・定型文のJSON書き出し/マージ取り込みのみ。設定の書き出しはない | [公式: FAQ](https://copyq.readthedocs.io/en/latest/faq.html) |
-| トレイ（メニューから番号キーで選択、全体ショートカット割当） | 未実装（入れるべき） | トレイなし。CopyQ自体もWindowsでトレイ位置/表示状態が復元されない既知問題がある | [公式: Known Issues](https://copyq.readthedocs.io/en/latest/known-issues.html) |
+| トレイ（メニューから番号キーで選択、全体ショートカット割当） | 部分実装（実機未検証） | トレイメニュー実装（2026-12-19）。番号キー選択・全体ショートカット割当はない | [公式: Known Issues](https://copyq.readthedocs.io/en/latest/known-issues.html) |
 | 通知（コピー時の表示間隔・行数設定） | 未実装（意図的に切った） | 常駐の邪魔をしない方針。トーストは操作結果のみ | [公式: FAQ](https://copyq.readthedocs.io/en/latest/faq.html) |
 | ログ（レベル・ファイル指定、F12）、セッション分離 | 未実装（入れるべき） | 障害切り分け手段がない。実機で「貼れない」時に原因を追えないのは運用上の穴 | [公式: FAQ](https://copyq.readthedocs.io/en/latest/faq.html) |
 | ファイルマネージャのコピーを再利用可能に保存（text/uri-list等） | 未実装（入れるべき） | クリボーのパス保存と同じ枠。パス保存だけなら軽い | [公式: FAQ](https://copyq.readthedocs.io/en/latest/faq.html) |
@@ -155,15 +155,14 @@ secret形式を既定で黙って無視し、コマンド（自動/メニュー/
 
 - Windows実機未検証（Ctrl2回押し、自動貼り付け、FIFOのCtrl+V横取り、DPAPI、画像イベント）。
   機能表の「実装済み」のうち実機依存分は、まだ「書いた」段階で「動いた」段階ではない。
-- secret形式・アプリ/ウィンドウ単位の除外がない。信頼の土台が文字列判定頼み。
-- トレイ常駐・自動起動トグル・ホットキー変更がない。常駐ツールとしての生活導線が未完成。
-- 定型文マクロ・明示整形・ファイルパス保存がない。日常の定型作業の深さでクリボーに届かない。
+- secret形式・アプリ単位除外、トレイ常駐・自動起動、ホットキー変更、定型文マクロは
+  2026-12-19に実装したが、Windows実機では未検証。明示整形・ファイルパス保存はない。
 - 保存基盤（localStorage＋DPAPI）の上限性能未計測。世代バックアップ・設定書き出し・ログもない。
 - コード署名なしでSmartScreen警告が出る。配布の信頼性でDittoに劣る。
 
-## 「入れるべき」候補（優先順位付き、実装は未承認）
+## 「入れるべき」候補（2026-12-19に上位5件を実装）
 
-判断はユーザーが行う。ここでは提案のみで、実装はしていない。
+ユーザーが「全部並行してやろう」と決定し、以下5件を実装した（実機未検証）。
 
 1. **Windows secret形式の無視**
    `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` /

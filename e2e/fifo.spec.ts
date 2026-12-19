@@ -26,7 +26,7 @@ test('LIFO: コピーと逆順に1件ずつ貼れる', async ({ page }) => {
   await rows.nth(1).click({ modifiers: ['Control'] })
   await rows.nth(2).click({ modifiers: ['Control'] })
   await page.getByRole('button', { name: 'LIFO', exact: true }).click()
-  await expect(page.locator('.queue-bar')).toContainText('LIFO 次（残り3件）: 丙')
+  await expect(page.locator('.queue-bar')).toContainText('LIFO 残り3件 · 次丙')
   await page.keyboard.press('Enter')
   await expect.poll(() => clipboardText(page)).toBe('丙')
   await page.keyboard.press('Enter')
@@ -53,7 +53,7 @@ test('キュー途中編集: 削除と並び替えと連結', async ({ page }) =
   await expect(page.locator('.queue-item')).toHaveCount(2)
   // 「三」を前へ
   await page.getByRole('button', { name: '「三」を1つ前へ' }).click()
-  await expect(page.locator('.queue-bar')).toContainText('次（残り2件）: 三')
+  await expect(page.locator('.queue-bar')).toContainText('FIFO 残り2件 · 次三')
   // 残りを連結
   await page.getByRole('button', { name: '連結' }).click()
   await expect.poll(() => clipboardText(page)).toBe('三\n一')

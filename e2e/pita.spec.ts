@@ -191,6 +191,46 @@ test('設定: キー操作一覧と自動貼り付けの既定切替', async ({ 
   await expect(page.locator('.status-hints')).toContainText('Enter コピー')
 })
 
+test('設定: 呼び出しキーをキャプチャで変更でき、衝突は弾かれて永続化される', async ({ page }) => {
+  await page.locator('.status-settings').click()
+  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Shift+V')
+
+  // 内部キー（Ctrl+Shift+X=監視の一時停止）は理由付きで弾かれ、元のまま
+  await page.getByRole('button', { name: '変更', exact: true }).click()
+  await expect(page.locator('.hotkey-kbd')).toContainText('キーを押してください')
+  await page.keyboard.press('Control+Shift+X')
+  await expect(page.locator('.settings-warning')).toContainText('監視の一時停止')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Shift+V')
+
+  // 押した組み合わせがそのまま記録される
+  await page.getByRole('button', { name: '変更', exact: true }).click()
+  await page.keyboard.press('Control+Alt+B')
+  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Alt+B')
+  await expect(page.locator('.key-list')).toContainText('代替 Ctrl+Alt+B')
+
+  // Ctrl 2回押しの間隔と無効化
+  const interval = page.getByLabel(/2回押しとみなす間隔/)
+  await interval.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(page.locator('.hotkey-interval-value')).toHaveText('450ms')
+  await page.getByLabel(/Ctrl 2回押しで呼び出す/).uncheck()
+  await expect(interval).toBeDisabled()
+
+  // 再読み込みしても残る
+  await page.reload()
+  await page.locator('.status-settings').click()
+  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Alt+B')
+  await expect(page.getByLabel(/Ctrl 2回押しで呼び出す/)).not.toBeChecked()
+  await expect(page.locator('.hotkey-interval-value')).toHaveText('450ms')
+
+  // 既定に戻せる
+  await page.getByRole('button', { name: '既定に戻す' }).click()
+  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Shift+V')
+  await expect(page.getByLabel(/Ctrl 2回押しで呼び出す/)).toBeChecked()
+  await expect(page.locator('.hotkey-interval-value')).toHaveText('400ms')
+})
+
 test('定型文: 追加・編集・削除がエディタでできる', async ({ page }) => {
   // Tabで定型文ビューへ（新しい順 → よく使う順 → 定型文）
   await page.keyboard.press('Tab')

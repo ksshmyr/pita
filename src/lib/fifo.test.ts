@@ -144,4 +144,10 @@ describe('改行区切りを1行ずつ（splitLines / queueFromLines）', () => 
     expect(queueFromLines(src, 'lifo').items.map((i) => i.text)).toEqual(['丙', '乙', '甲'])
     expect(queueFromLines(src).items[0].id).not.toBe(queueFromLines(src).items[1].id)
   })
+  it('定型文を分けると各行も定型文のまま（マクロ展開の対象にする）', () => {
+    const src = { ...item('m', '{{date}}\n{{time}}', 100), pinned: true }
+    expect(queueFromLines(src).items.every((i) => i.pinned)).toBe(true)
+    const plain = item('m', '甲\n乙', 100)
+    expect(queueFromLines(plain).items.every((i) => !i.pinned)).toBe(true)
+  })
 })

@@ -5,7 +5,6 @@ import {
   DISPLAY_LIMIT,
   formatRelativeTime,
   indexForQuickKey,
-  joinForPaste,
   moveSelection,
   removeFromHistory,
   restoreToHistory,
@@ -19,19 +18,41 @@ import {
   type SortMode,
 } from '../lib/history'
 import {
+  applyDoubleCtrlSettings,
+  applySummonHotkey,
   fifoPasteNow,
   hideAndPaste,
   hideWindow,
+  isClipboardSecret,
   isTauri,
   setFifoMode,
   readClipboardImage,
   readClipboardText,
   setDisplayPosition,
+  setSummonHotkeyCapture,
   shouldRecord,
+  shouldRecordImage,
   writeClipboardImage,
   writeClipboardText,
 } from '../lib/clipboard'
 import { checkExcluded, invalidPatterns, type PatternMode } from '../lib/exclude'
+import {
+  createAppExcludeRule,
+  invalidAppExcludeRules,
+  parseAppExcludeRules,
+  parseClipboardSource,
+  type AppExcludeKind,
+  type AppExcludeRule,
+  type ClipboardSource,
+} from '../lib/app-exclude'
+import {
+  autostartUiState,
+  isAutostartEnabled,
+  isPauseChangedPayload,
+  PAUSE_CHANGED_EVENT,
+  setAutostartEnabled,
+  setPausedInTray,
+} from '../lib/tray'
 import {
   DISPLAY_POSITION_LABELS,
   DISPLAY_POSITION_MODES,
@@ -47,7 +68,6 @@ import {
   fifoPreview,
   fifoRemaining,
   fifoUndo,
-  joinQueueRemaining,
   moveQueueItem,
   queueFromLines,
   removeQueueItem,
@@ -66,6 +86,19 @@ import {
 } from '../lib/backup'
 import { loadStoredHistory, saveStoredHistory } from '../lib/storage'
 import {
+  clampDoubleCtrlInterval,
+  DEFAULT_HOTKEY_SETTINGS,
+  DOUBLE_CTRL_INTERVAL_MAX,
+  DOUBLE_CTRL_INTERVAL_MIN,
+  DOUBLE_CTRL_INTERVAL_STEP,
+  HOTKEY_STORAGE_KEY,
+  hotkeyFromKeyEvent,
+  hotkeyLabel,
+  parseHotkeySettings,
+  serializeHotkeySettings,
+  type HotkeySettings,
+} from '../lib/hotkey'
+import {
   createSnippet,
   decodeCsvBytes,
   importTemplates,
@@ -74,6 +107,7 @@ import {
   templatesToCsv,
   updateSnippet,
 } from '../lib/templates'
+import { expandMacros, inspectMacros, type MacroWarning } from '../lib/macro'
 import './ClipboardHistory.css'
 
 const SORT_KEY = 'pita-sort-mode'
@@ -82,6 +116,7 @@ const PATTERNS_KEY = 'pita-exclude-patterns'
 const POSITION_KEY = 'pita-display-position'
 const AUTO_PASTE_KEY = 'pita-auto-paste'
 const PATTERN_MODE_KEY = 'pita-pattern-mode'
+const APP_RULES_KEY = 'pita-app-exclude-rules'
 const HINT_KEY = 'pita-first-hint'
 const USE_COUNT_KEY = 'pita-use-count'
 
@@ -151,6 +186,10 @@ export default function ClipboardHistory() {
     () => localStorage.getItem(PATTERNS_KEY) ?? '',
   )
   const [showSettings, setShowSettings] = useState(false)
+  // アプリ / ウィンドウ単位の除外（コピー元指定）。照合形式は patternMode を共有する
+  const [appRules, setAppRules] = useState<AppExcludeRule[]>(() =>
+    parseAppExcludeRules(localStorage.getItem(APP_RULES_KEY)),
+  )
   // 定型文エディタ: 項目id、'new'（新規追加）、null（閉じている）
   const [editingId, setEditingId] = useState<string | 'new' | null>(null)
   const [editGroup, setEditGroup] = useState('')
@@ -159,6 +198,14 @@ export default function ClipboardHistory() {
   const [now, setNow] = useState(() => Date.now())
   const [displayPosition, setDisplayPositionMode] =
     useState<DisplayPositionMode>(loadDisplayPosition)
+  // 呼び出しキー設定（代替キー＋Ctrl 2回押し）。保存は登録成功後だけ
+  const [hotkeySettings, setHotkeySettings] = useState<HotkeySettings>(() =>
+    parseHotkeySettings(localStorage.getItem(HOTKEY_STORAGE_KEY)),
+  )
+  const [hotkeyError, setHotkeyError] = useState('')
+  const [capturingHotkey, setCapturingHotkey] = useState(false)
+  const [hotkeyBusy, setHotkeyBusy] = useState(false)
+  const hotkeySettingsRef = useRef(hotkeySettings)
   const [queue, setQueue] = useState<FifoQueue | null>(null)
   const [backupPassphrase, setBackupPassphrase] = useState('')
   // 除外パターンの解釈。既存パターンがある人は従来どおり正規表現、
@@ -175,6 +222,10 @@ export default function ClipboardHistory() {
       Number(localStorage.getItem(USE_COUNT_KEY) ?? 0) < 5,
   )
   const [discardArmed, setDiscardArmed] = useState(false)
+  // 自動起動（Windows版のみ）。null は未取得で、その間トグルは無効。
+  const [autostart, setAutostart] = useState<boolean | null>(null)
+  const [autostartBusy, setAutostartBusy] = useState(false)
+  const [autostartFailed, setAutostartFailed] = useState(false)
   // 非カーソル行へマウスが入った直後は、出現した行アクションを受け付けない。
   // 「行をクリック＝コピー」のつもりが右端の×削除になる事故を防ぐ。
   const [guardedActionsId, setGuardedActionsId] = useState<string | null>(null)
@@ -207,12 +258,16 @@ export default function ClipboardHistory() {
     () => (patternMode === 'regex' ? invalidPatterns(userPatterns) : []),
     [userPatterns, patternMode],
   )
+  const badAppRules = useMemo(
+    () => invalidAppExcludeRules(appRules, patternMode),
+    [appRules, patternMode],
+  )
 
   // 監視コールバックから最新の設定を読むための参照
-  const recordOptionsRef = useRef({ paused, userPatterns, patternMode })
+  const recordOptionsRef = useRef({ paused, userPatterns, patternMode, appRules })
   useEffect(() => {
-    recordOptionsRef.current = { paused, userPatterns, patternMode }
-  }, [paused, userPatterns, patternMode])
+    recordOptionsRef.current = { paused, userPatterns, patternMode, appRules }
+  }, [paused, userPatterns, patternMode, appRules])
 
   const flash = (message: string, keepUndo = false) => {
     if (!keepUndo) setUndoRemoved(null)
@@ -267,6 +322,11 @@ export default function ClipboardHistory() {
   }, [sortMode])
   useEffect(() => {
     localStorage.setItem(PAUSED_KEY, paused ? '1' : '0')
+    // トレイのツールチップとメニュー文言へ同期する。
+    // 起動直後にも走るので、保存済みの状態がトレイへ反映される。
+    void setPausedInTray(paused).catch(() => {
+      // トレイが使えない環境では表示同期だけ諦める（監視自体は効く）
+    })
   }, [paused])
   useEffect(() => {
     localStorage.setItem(PATTERNS_KEY, patternsText)
@@ -277,6 +337,177 @@ export default function ClipboardHistory() {
   useEffect(() => {
     localStorage.setItem(PATTERN_MODE_KEY, patternMode)
   }, [patternMode])
+  useEffect(() => {
+    localStorage.setItem(APP_RULES_KEY, JSON.stringify(appRules))
+  }, [appRules])
+
+  const persistHotkeySettings = (next: HotkeySettings) => {
+    hotkeySettingsRef.current = next
+    setHotkeySettings(next)
+    localStorage.setItem(HOTKEY_STORAGE_KEY, serializeHotkeySettings(next))
+  }
+
+  // 起動時に保存済みの呼び出しキー設定をRust側へ適用する。
+  // 登録できない（他アプリと競合）場合は既定キーへ戻して知らせる。
+  useEffect(() => {
+    const initial = hotkeySettingsRef.current
+    void applyDoubleCtrlSettings(
+      initial.doubleCtrlEnabled,
+      initial.doubleCtrlIntervalMs,
+    ).catch(() => {})
+    void (async () => {
+      try {
+        await applySummonHotkey(initial.summon)
+      } catch {
+        const fallbackHint = initial.doubleCtrlEnabled
+          ? 'Ctrl 2回押しでは呼び出せます。'
+          : '設定で別のキーを選び直してください。'
+        if (initial.summon === DEFAULT_HOTKEY_SETTINGS.summon) {
+          setHotkeyError(
+            `呼び出しキー「${hotkeyLabel(initial.summon)}」を登録できませんでした` +
+              `（他のアプリと競合している可能性があります）。${fallbackHint}`,
+          )
+          return
+        }
+        persistHotkeySettings({
+          ...initial,
+          summon: DEFAULT_HOTKEY_SETTINGS.summon,
+        })
+        try {
+          await applySummonHotkey(DEFAULT_HOTKEY_SETTINGS.summon)
+          setHotkeyError(
+            `保存されていた呼び出しキー「${hotkeyLabel(initial.summon)}」を登録できなかったため、` +
+              `既定の「${hotkeyLabel(DEFAULT_HOTKEY_SETTINGS.summon)}」に戻しました。`,
+          )
+        } catch {
+          setHotkeyError(
+            `呼び出しキー「${hotkeyLabel(initial.summon)}」も既定の` +
+              `「${hotkeyLabel(DEFAULT_HOTKEY_SETTINGS.summon)}」も登録できませんでした` +
+              `（他のアプリと競合している可能性があります）。${fallbackHint}`,
+          )
+        }
+      }
+    })()
+    // 初回だけ適用する（以降の変更は各ハンドラが反映する）
+  }, [])
+
+  // 新しい呼び出しキーを登録する。失敗したら旧設定のままエラー表示
+  // （Rust側でも旧キーの登録は維持される）。
+  const commitSummonHotkey = async (nextSummon: string) => {
+    const previous = hotkeySettingsRef.current
+    setCapturingHotkey(false)
+    if (nextSummon === previous.summon) {
+      // キャプチャで外していた場合は元に戻す
+      await setSummonHotkeyCapture(false).catch(() => {})
+      return
+    }
+    setHotkeyBusy(true)
+    try {
+      await applySummonHotkey(nextSummon)
+      persistHotkeySettings({ ...previous, summon: nextSummon })
+      setHotkeyError('')
+      flash(`呼び出しキーを ${hotkeyLabel(nextSummon)} にしました`)
+    } catch (error) {
+      // Rust側で旧キーまで登録し直せなかった場合は、その旨を伝える
+      const lostPrevious =
+        error instanceof Error && error.message.includes('元のキーも登録し直せませんでした')
+      setHotkeyError(
+        lostPrevious
+          ? `「${hotkeyLabel(nextSummon)}」は登録できず、元の` +
+              `「${hotkeyLabel(previous.summon)}」も登録し直せませんでした。` +
+              '別の組み合わせを試してください。'
+          : `「${hotkeyLabel(nextSummon)}」は登録できませんでした` +
+              `（他のアプリと競合している可能性があります）。` +
+              `「${hotkeyLabel(previous.summon)}」のままです。`,
+      )
+    } finally {
+      setHotkeyBusy(false)
+    }
+  }
+
+  const startHotkeyCapture = async () => {
+    setHotkeyError('')
+    try {
+      // 今の組み合わせを押してもウィンドウが閉じないよう一時的に外す
+      await setSummonHotkeyCapture(true)
+      setCapturingHotkey(true)
+    } catch {
+      setHotkeyError(
+        '現在の呼び出しキーを一時的に外せなかったため、変更を開始できませんでした。',
+      )
+    }
+  }
+
+  const cancelHotkeyCapture = async () => {
+    setCapturingHotkey(false)
+    try {
+      await setSummonHotkeyCapture(false)
+    } catch {
+      setHotkeyError(
+        '元の呼び出しキーを登録し直せませんでした。もう一度「変更」を押して設定し直してください。',
+      )
+    }
+  }
+
+  const updateDoubleCtrl = (patch: Partial<HotkeySettings>) => {
+    const next: HotkeySettings = {
+      ...hotkeySettingsRef.current,
+      ...patch,
+    }
+    next.doubleCtrlIntervalMs = clampDoubleCtrlInterval(next.doubleCtrlIntervalMs)
+    persistHotkeySettings(next)
+    void applyDoubleCtrlSettings(
+      next.doubleCtrlEnabled,
+      next.doubleCtrlIntervalMs,
+    ).catch(() => setHotkeyError('Ctrl 2回押しの設定を反映できませんでした。'))
+  }
+
+  const resetHotkeySettings = async () => {
+    updateDoubleCtrl({
+      doubleCtrlEnabled: DEFAULT_HOTKEY_SETTINGS.doubleCtrlEnabled,
+      doubleCtrlIntervalMs: DEFAULT_HOTKEY_SETTINGS.doubleCtrlIntervalMs,
+    })
+    await commitSummonHotkey(DEFAULT_HOTKEY_SETTINGS.summon)
+  }
+
+  // キャプチャ中はキー入力を横取りする（アプリ内のショートカットを発火させない）
+  const hotkeyCaptureHandlersRef = useRef({ commitSummonHotkey, cancelHotkeyCapture })
+  useEffect(() => {
+    hotkeyCaptureHandlersRef.current = { commitSummonHotkey, cancelHotkeyCapture }
+  })
+  useEffect(() => {
+    if (!capturingHotkey) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.repeat) return
+      const result = hotkeyFromKeyEvent(event)
+      if (result.status === 'pending') return
+      if (result.status === 'cancel') {
+        void hotkeyCaptureHandlersRef.current.cancelHotkeyCapture()
+      } else if (result.status === 'invalid') {
+        // キャプチャは続けて、別の組み合わせを押せるようにする
+        setHotkeyError(result.reason)
+      } else {
+        void hotkeyCaptureHandlersRef.current.commitSummonHotkey(result.value)
+      }
+    }
+    // フォーカスを失ったら取消して元のキーを戻す（一時停止状態を残さない）
+    const onBlur = () => void hotkeyCaptureHandlersRef.current.cancelHotkeyCapture()
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [capturingHotkey])
+
+  // 設定を閉じたらキャプチャも終わらせ、元のキーを戻す
+  useEffect(() => {
+    if (!showSettings && capturingHotkey) {
+      void hotkeyCaptureHandlersRef.current.cancelHotkeyCapture()
+    }
+  }, [showSettings, capturingHotkey])
 
   useEffect(() => {
     if (editingId !== null) editTextRef.current?.focus()
@@ -321,7 +552,7 @@ export default function ClipboardHistory() {
       ? 0
       : Math.min(Math.max(cursor, 0), visible.length - 1)
   const pinnedCount = useMemo(() => items.filter((i) => i.pinned).length, [items])
-  // まとめ/FIFOの実行順（joinForPaste/startFifoと同じ順）を番号で見せる
+  // まとめ/FIFOの実行順（コピーした順）を番号で見せる
   const selectedOrder = useMemo(() => {
     const ordered = items.filter((i) => selected.has(i.id)).reverse()
     return new Map(ordered.map((item, index) => [item.id, index + 1]))
@@ -331,6 +562,7 @@ export default function ClipboardHistory() {
   // WM_CLIPBOARDUPDATE を受けて "clipboard-changed" を送るので、
   // 変化した瞬間だけ読みに行く（旧500msポーリングは廃止）。
   // 重複は addToHistory が吸収し、自分のコピーは lastSeenRef で反響を除く。
+  // secret形式はRust側がイベント自体を止め、ここでも内容を読む前に捨てる。
   // 一時停止と除外ルールもここで効く。Web版は権限上監視できないので
   // 貼り付け追加のみ。イベント登録に失敗した場合だけ、監視が止まらない
   // ようポーリングにフォールバックする。
@@ -341,8 +573,13 @@ export default function ClipboardHistory() {
     let timer: number | undefined
     let capturing = false
     let pending = false
+    let pendingSource: ClipboardSource | null = null
 
-    const captureOnce = async () => {
+    const captureOnce = async (source: ClipboardSource | null) => {
+      // secret形式（パスワードマネージャー等の意思表示）は、内容を
+      // 読む前に形式だけで捨てる。履歴にもFIFOキューにも入らない。
+      // 起動直後の1回とポーリングフォールバックもここを通る。
+      if (await isClipboardSecret()) return
       // コピー直後は所有元がクリップボードを掴んでいて読めないことがある。
       // 短く数回だけ再試行し、それでも駄目なら次の変化を待つ。
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -350,7 +587,7 @@ export default function ClipboardHistory() {
           const text = await readClipboardText()
           if (text.trim()) {
             lastSeenImageRef.current = null
-            if (shouldRecord(lastSeenRef.current, text, recordOptionsRef.current)) {
+            if (shouldRecord(lastSeenRef.current, text, { ...recordOptionsRef.current, source })) {
               if (queueRef.current) {
                 // FIFO/LIFOモード中のコピーは履歴に残さず、キューだけに集める。
                 // 除外ルール・一時停止は shouldRecord で通常どおり効く。
@@ -376,8 +613,8 @@ export default function ClipboardHistory() {
           }
         }
       }
-      // テキストがなければ画像を試す（一時停止中は記録しない）
-      if (recordOptionsRef.current.paused) return
+      // テキストがなければ画像を試す（一時停止中・除外アプリからは記録しない）
+      if (!shouldRecordImage({ ...recordOptionsRef.current, source })) return
       try {
         const image = await readClipboardImage()
         if (image.dataUrl !== lastSeenImageRef.current) {
@@ -405,34 +642,41 @@ export default function ClipboardHistory() {
       }
     }
 
-    // 連続変化で読み取りが重ならないよう、実行中は1回分だけ溜める
-    const capture = () => {
+    // 連続変化で読み取りが重ならないよう、実行中は1回分だけ溜める。
+    // 溜める分は最新のコピー元で判定する（古いsourceで誤判定しない）。
+    const capture = (source: ClipboardSource | null = null) => {
       if (capturing) {
         pending = true
+        pendingSource = source
         return
       }
       capturing = true
-      void captureOnce().finally(() => {
+      void captureOnce(source).finally(() => {
         capturing = false
         if (pending && !disposed) {
           pending = false
-          capture()
+          capture(pendingSource)
         }
       })
     }
 
-    // 起動時点で入っている分も1回拾う（旧ポーリングと同じ挙動）
+    // 起動時点で入っている分も1回拾う（旧ポーリングと同じ挙動）。
+    // この時点のコピー元は不明なので source なし＝素通し。
     capture()
 
     void import('@tauri-apps/api/event')
-      .then(({ listen }) => listen('clipboard-changed', capture))
+      .then(({ listen }) =>
+        listen<unknown>('clipboard-changed', (event) =>
+          capture(parseClipboardSource(event.payload)),
+        ),
+      )
       .then((fn) => {
         if (disposed) fn()
         else unlisten = fn
       })
       .catch(() => {
         // イベントが使えない環境では監視を止めないためポーリングに戻す
-        if (!disposed) timer = window.setInterval(capture, 500)
+        if (!disposed) timer = window.setInterval(() => capture(), 500)
       })
 
     return () => {
@@ -447,6 +691,57 @@ export default function ClipboardHistory() {
       ?.querySelector('.history-item.cursor')
       ?.scrollIntoView({ block: 'nearest' })
   }, [safeCursor, visible])
+
+  // 定型文マクロ展開（{{date}} {{clipboard}} {{fifo}} 等）。
+  // 展開は貼り付け/コピー実行時だけ。保存・履歴は記法のまま。
+  // fifoItems はキューの残り（貼る順、画像は null）。
+  const expandSnippet = async (
+    text: string,
+    fifoItems: readonly (string | null)[],
+  ): Promise<{ text: string; warnings: MacroWarning[]; fifoConsumed: number }> => {
+    const info = inspectMacros(text)
+    if (!info.hasMacro) return { text, warnings: [], fifoConsumed: 0 }
+    let clipboard: string | null = null
+    if (info.needsClipboard) {
+      // 書き込む前に読む。読めなければ null のまま渡し、記法を残して警告させる
+      try {
+        clipboard = await readClipboardText()
+      } catch {
+        clipboard = null
+      }
+    }
+    return expandMacros(text, { now: new Date(), clipboard, fifo: fifoItems })
+  }
+
+  const queueFifoTexts = (
+    queueSnapshot: FifoQueue | null,
+    from: number = queueSnapshot?.index ?? 0,
+  ): (string | null)[] =>
+    queueSnapshot
+      ? queueSnapshot.items
+          .slice(from)
+          .map((item) => (item.kind === 'image' ? null : item.text))
+      : []
+
+  // {{fifo}} で消費した分だけキューを進める。コピー成功後にだけ呼ぶ。
+  // 展開中にキューが変わっていたら消費しない（二重消費の防止）。
+  const consumeQueue = (queueSnapshot: FifoQueue | null, consumed: number) => {
+    if (!queueSnapshot || consumed <= 0) return
+    if (queueRef.current !== queueSnapshot) return
+    const next = {
+      ...queueSnapshot,
+      index: Math.min(queueSnapshot.items.length, queueSnapshot.index + consumed),
+    }
+    if (fifoDone(next)) {
+      updateQueue(null)
+      if (isTauri()) void setFifoMode(false)
+    } else {
+      updateQueue(next)
+    }
+  }
+
+  const macroWarningSuffix = (warnings: MacroWarning[]): string =>
+    warnings.length > 0 ? '（マクロの一部を展開できませんでした）' : ''
 
   const copyText = async (text: string, message: string): Promise<boolean> => {
     try {
@@ -470,6 +765,7 @@ export default function ClipboardHistory() {
     const autoPaste =
       mode === 'paste' ? true : mode === 'invert' ? !autoPasteDefault : autoPasteDefault
     let copied: boolean
+    let pendingConsume: { snapshot: FifoQueue | null; consumed: number } | null = null
     if (item.kind === 'image' && item.imageDataUrl) {
       try {
         await writeClipboardImage(item.imageDataUrl)
@@ -480,6 +776,14 @@ export default function ClipboardHistory() {
         flash('コピーできませんでした')
         copied = false
       }
+    } else if (item.pinned) {
+      const queueSnapshot = queueRef.current
+      const expanded = await expandSnippet(item.text, queueFifoTexts(queueSnapshot))
+      copied = await copyText(
+        expanded.text,
+        'コピーしました' + macroWarningSuffix(expanded.warnings),
+      )
+      if (copied) pendingConsume = { snapshot: queueSnapshot, consumed: expanded.fifoConsumed }
     } else {
       copied = await copyText(item.text, 'コピーしました')
     }
@@ -501,10 +805,11 @@ export default function ClipboardHistory() {
     )
     if (autoPaste) await hideAndPaste()
     else await hideWindow()
+    if (pendingConsume) consumeQueue(pendingConsume.snapshot, pendingConsume.consumed)
     return true
   }
 
-  const handlePaste = (event: React.ClipboardEvent) => {
+  const handlePaste = async (event: React.ClipboardEvent) => {
     // エディタや設定の入力欄への貼り付けは通常の編集として通す
     if ((event.target as HTMLElement).closest('.snippet-editor, .settings-panel')) return
     const text = event.clipboardData.getData('text')
@@ -520,6 +825,10 @@ export default function ClipboardHistory() {
     }
     if (isTauri() && (event.target as HTMLElement) === searchRef.current) {
       // デスクトップ版は監視で履歴に入る。検索欄への貼り付けは検索として通す
+      return
+    }
+    if (await isClipboardSecret()) {
+      flash('secret形式のため記録しませんでした')
       return
     }
     if (checkExcluded(text, userPatterns, patternMode).excluded) {
@@ -740,14 +1049,18 @@ export default function ClipboardHistory() {
   }
 
   /** 次の1件をクリップボードへ入れる。反響で二重に集めないよう先に既読化する。 */
-  const writeQueueItem = async (item: HistoryItem): Promise<boolean> => {
+  const writeQueueItem = async (
+    item: HistoryItem,
+    expandedText?: string,
+  ): Promise<boolean> => {
     try {
       if (item.kind === 'image' && item.imageDataUrl) {
         lastSeenImageRef.current = item.imageDataUrl
         await writeClipboardImage(item.imageDataUrl)
       } else {
-        lastSeenRef.current = item.text
-        await writeClipboardText(item.text)
+        const text = expandedText ?? item.text
+        lastSeenRef.current = text
+        await writeClipboardText(text)
       }
       return true
     } catch {
@@ -768,11 +1081,24 @@ export default function ClipboardHistory() {
     const advanced = fifoAdvance(active)
     const done = fifoDone(advanced)
     updateQueue(done ? null : advanced)
+    // 定型文の行はマクロ展開する。{{fifo}} は自分より後ろの残りから引き、
+    // 消費した分は成功後に追加で進める（先に進めた分と二重に数えない）。
+    const expanded =
+      current.pinned && current.kind !== 'image'
+        ? await expandSnippet(current.text, queueFifoTexts(active, active.index + 1))
+        : null
+    const consumeExpanded = () => {
+      if (expanded && !done) consumeQueue(advanced, expanded.fifoConsumed)
+    }
     if (fromHook) {
       // 横取りしたCtrl+Vの代わりに、入れた1件を合成入力で貼る
-      if (await writeQueueItem(current)) {
+      if (await writeQueueItem(current, expanded?.text)) {
         await fifoPasteNow()
-        if (done) endQueue()
+        consumeExpanded()
+        if (expanded && expanded.warnings.length > 0) {
+          flash('マクロの一部を展開できませんでした')
+        }
+        if (done || !queueRef.current) endQueue()
       } else if (queueRef.current === (done ? null : advanced)) {
         updateQueue(active)
       }
@@ -780,10 +1106,11 @@ export default function ClipboardHistory() {
     }
     // Enter方式（Web版フォールバック／編集中）も同じ書き込み経路。
     // 履歴への再追加はしない（1行ずつの行が履歴を汚さないため）。
-    if (await writeQueueItem(current)) {
-      flash('コピーしました')
+    if (await writeQueueItem(current, expanded?.text)) {
+      flash('コピーしました' + macroWarningSuffix(expanded?.warnings ?? []))
       await hideAndPaste()
-      if (done) endQueue()
+      consumeExpanded()
+      if (done || !queueRef.current) endQueue()
       else if (isTauri()) void setFifoMode(true)
     } else if (queueRef.current === (done ? null : advanced)) {
       updateQueue(active)
@@ -797,19 +1124,85 @@ export default function ClipboardHistory() {
     flash('1件戻しました')
   }
 
-  // 残りを連結して一度に貼る（クリボーの連結）
+  // 残りを連結して一度に貼る（クリボーの連結）。
+  // 定型文の行は日時・クリップボードのマクロだけ展開する。
+  // キュー自体を連結しているので {{fifo}} は引かず、記法を残して警告する。
   const joinQueue = async () => {
     const active = queueRef.current ?? queue
     if (!active) return
-    const { text, count, skipped } = joinQueueRemaining(active)
-    if (count === 0) {
+    const rest = active.items.slice(active.index)
+    const textItems = rest.filter((item) => item.kind !== 'image')
+    const skipped = rest.length - textItems.length
+    if (textItems.length === 0) {
       flash('連結できるテキストが残っていません')
       return
     }
+    const warnings: MacroWarning[] = []
+    const parts: string[] = []
+    for (const item of textItems) {
+      if (item.pinned) {
+        const expanded = await expandSnippet(item.text, [])
+        parts.push(expanded.text)
+        warnings.push(...expanded.warnings)
+      } else {
+        parts.push(item.text)
+      }
+    }
+    const text = parts.join('\n')
     lastSeenRef.current = text
-    if (!(await copyText(text, `${count}件を連結しました` + (skipped > 0 ? `（画像${skipped}件は除く）` : '')))) return
+    if (
+      !(await copyText(
+        text,
+        `${textItems.length}件を連結しました` +
+          (skipped > 0 ? `（画像${skipped}件は除く）` : '') +
+          macroWarningSuffix(warnings),
+      ))
+    )
+      return
     endQueue()
     await hideAndPaste()
+  }
+
+  // まとめ貼り: 選択した項目をコピーした順（古い順）で連結する。
+  // 定型文はマクロ展開し、{{fifo}} の消費は項目をまたいで続く。
+  const joinSelected = async (autoPaste: boolean) => {
+    const ordered = items
+      .filter((item) => selected.has(item.id) && item.kind !== 'image')
+      .reverse()
+    const hiddenCount = [...selected].filter(
+      (id) => !visible.some((item) => item.id === id),
+    ).length
+    const queueSnapshot = queueRef.current
+    let fifoItems = queueFifoTexts(queueSnapshot)
+    let fifoConsumed = 0
+    const warnings: MacroWarning[] = []
+    const parts: string[] = []
+    for (const item of ordered) {
+      if (item.pinned) {
+        const expanded = await expandSnippet(item.text, fifoItems)
+        parts.push(expanded.text)
+        warnings.push(...expanded.warnings)
+        fifoItems = fifoItems.slice(expanded.fifoConsumed)
+        fifoConsumed += expanded.fifoConsumed
+      } else {
+        parts.push(item.text)
+      }
+    }
+    const copied = await copyText(
+      parts.join('\n'),
+      (ordered.length < selected.size
+        ? `テキスト${ordered.length}件をまとめました（画像は除く）`
+        : `${selected.size}件をまとめました`) +
+        (hiddenCount > 0 ? `（検索で非表示の${hiddenCount}件を含む）` : '') +
+        macroWarningSuffix(warnings),
+    )
+    if (!copied) return // 失敗時は選択を残して再試行できるようにする
+    setSelected(new Set())
+    anchorRef.current = null
+    searchRef.current?.focus()
+    if (autoPaste) await hideAndPaste()
+    else await hideWindow()
+    consumeQueue(queueSnapshot, fifoConsumed)
   }
 
   // Rustフックからのイベント（Ctrl+V横取り・Ctrl+Shift+Z・Esc）。
@@ -843,6 +1236,74 @@ export default function ClipboardHistory() {
       unlisteners.forEach((fn) => fn())
     }
   }, [])
+
+  // トレイメニューからの一時停止・再開をフロントの paused 状態へ反映する。
+  // 反映後は上の effect が set_paused で Rust へ戻すが、set_paused は
+  // イベントを出さないので往復ループにはならない。
+  useEffect(() => {
+    if (!isTauri()) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen(PAUSE_CHANGED_EVENT, (event) => {
+          if (!isPauseChangedPayload(event.payload)) return
+          if (event.payload !== recordOptionsRef.current.paused) {
+            flash(event.payload ? '監視を一時停止しました' : '監視を再開しました')
+          }
+          setPaused(event.payload)
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {
+        // イベントが使えない環境では画面内の切り替えに留まる
+      })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+    // flash は毎レンダー作り直されるが、購読は一度だけでよい
+  }, [])
+
+  // 自動起動の現在状態を設定トグルへ反映する（Windows版のみ）。
+  useEffect(() => {
+    if (!isTauri()) return
+    let cancelled = false
+    isAutostartEnabled()
+      .then((enabled) => {
+        if (!cancelled) setAutostart(enabled)
+      })
+      .catch(() => {
+        if (!cancelled) setAutostartFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const toggleAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true)
+    try {
+      await setAutostartEnabled(enabled)
+      setAutostart(enabled)
+      setAutostartFailed(false)
+      flash(enabled ? '自動起動をオンにしました' : '自動起動をオフにしました')
+    } catch {
+      flash('自動起動の設定を変更できませんでした')
+      // 実状態と表示が食い違わないよう読み直す
+      try {
+        setAutostart(await isAutostartEnabled())
+      } catch {
+        setAutostart(null)
+        setAutostartFailed(true)
+      }
+    } finally {
+      setAutostartBusy(false)
+    }
+  }
 
   // バックアップ: パスフレーズがあれば暗号化、なければ平文JSONで書き出す
   const exportBackup = async () => {
@@ -1286,6 +1747,21 @@ export default function ClipboardHistory() {
             />
             選んだら自動で貼り付ける（Alt併用で逆転）
           </label>
+          <label className="settings-row">
+            <input
+              type="checkbox"
+              checked={autostartUiState(isTauri(), autostart, autostartBusy).checked}
+              disabled={autostartUiState(isTauri(), autostart, autostartBusy).disabled}
+              onChange={(e) => void toggleAutostart(e.target.checked)}
+            />
+            Windows起動時に自動で起動する
+            {!isTauri() && '（Windows版で有効）'}
+            {isTauri() && autostartFailed && '（状態を取得できませんでした）'}
+          </label>
+          <p className="settings-note">
+            ウィンドウを閉じてもトレイに常駐します。終了はトレイアイコンの
+            右クリックメニューから。自動起動時はウィンドウを出さずに常駐します。
+          </p>
           <p className="settings-note">
             パスワードらしい文字列・トークン・秘密鍵・6桁コードは、既定で記録しません。
             追加で除外したいものは1行に1つ書いてください。
@@ -1320,6 +1796,82 @@ export default function ClipboardHistory() {
             </p>
           )}
           <div className="settings-group">
+            <span className="settings-label">除外するアプリ / ウィンドウ（Windows版で有効）</span>
+            <p className="settings-note">
+              コピー元の実行ファイル名・ウィンドウタイトルが当たるものは記録しません
+              （画像も含む）。
+              {patternMode === 'plain'
+                ? '部分一致で、大文字小文字は区別しません。'
+                : '上の設定と同じく正規表現で照合します（大文字小文字は区別しません）。'}
+              Web版はコピー元が分からないため効きません。
+            </p>
+            {appRules.map((rule) => (
+              <div className="app-exclude-row" key={rule.id}>
+                <select
+                  className="app-exclude-kind"
+                  value={rule.kind}
+                  onChange={(e) =>
+                    setAppRules((prev) =>
+                      prev.map((r) =>
+                        r.id === rule.id
+                          ? { ...r, kind: e.target.value as AppExcludeKind }
+                          : r,
+                      ),
+                    )
+                  }
+                  aria-label="除外の対象"
+                >
+                  <option value="app">アプリ名</option>
+                  <option value="title">ウィンドウ名</option>
+                </select>
+                <input
+                  className="patterns-input app-exclude-pattern"
+                  value={rule.pattern}
+                  onChange={(e) =>
+                    setAppRules((prev) =>
+                      prev.map((r) =>
+                        r.id === rule.id ? { ...r, pattern: e.target.value } : r,
+                      ),
+                    )
+                  }
+                  placeholder={rule.kind === 'app' ? '例: KeePass.exe' : '例: 銀行'}
+                  aria-label={
+                    rule.kind === 'app'
+                      ? '除外する実行ファイル名'
+                      : '除外するウィンドウタイトル'
+                  }
+                  aria-invalid={badAppRules.includes(rule) || undefined}
+                />
+                <button
+                  type="button"
+                  className="app-exclude-remove"
+                  onClick={() =>
+                    setAppRules((prev) => prev.filter((r) => r.id !== rule.id))
+                  }
+                  aria-label="この除外ルールを削除"
+                  title="削除"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            {badAppRules.length > 0 && (
+              <p className="settings-warning">
+                正規表現として読めないルールがあります:{' '}
+                {badAppRules.map((rule) => rule.pattern).join(' / ')}
+              </p>
+            )}
+            <div className="backup-actions">
+              <button
+                type="button"
+                className="queue-button"
+                onClick={() => setAppRules((prev) => [...prev, createAppExcludeRule()])}
+              >
+                ＋ 除外ルールを追加
+              </button>
+            </div>
+          </div>
+          <div className="settings-group">
             <span className="settings-label">表示位置（Windows版で有効）</span>
             <div className="position-options" role="radiogroup" aria-label="表示位置">
               {DISPLAY_POSITION_MODES.map((mode) => (
@@ -1334,6 +1886,76 @@ export default function ClipboardHistory() {
                 </label>
               ))}
             </div>
+          </div>
+          <div className="settings-group">
+            <span className="settings-label">呼び出しキー（Windows版で有効）</span>
+            <div className="hotkey-row">
+              <span>代替キー</span>
+              <kbd className="hotkey-kbd">
+                {capturingHotkey
+                  ? 'キーを押してください…'
+                  : hotkeyLabel(hotkeySettings.summon)}
+              </kbd>
+              <button
+                type="button"
+                className="queue-button"
+                disabled={hotkeyBusy}
+                onClick={() =>
+                  void (capturingHotkey ? cancelHotkeyCapture() : startHotkeyCapture())
+                }
+              >
+                {capturingHotkey ? '取消' : '変更'}
+              </button>
+              <button
+                type="button"
+                className="queue-button"
+                disabled={hotkeyBusy || capturingHotkey}
+                onClick={() => void resetHotkeySettings()}
+              >
+                既定に戻す
+              </button>
+            </div>
+            <p className="settings-note">
+              「変更」を押して、使いたい組み合わせをそのまま押してください（Escで取消）。
+              修飾キーは2つ以上（F1〜F12は1つでも可）。
+              他のアプリと競合する場合は登録できず、元のキーのままになります。
+            </p>
+            {hotkeyError && (
+              <p className="settings-warning" role="alert">
+                {hotkeyError}
+              </p>
+            )}
+            <label className="settings-row">
+              <input
+                type="checkbox"
+                checked={hotkeySettings.doubleCtrlEnabled}
+                onChange={(e) =>
+                  updateDoubleCtrl({ doubleCtrlEnabled: e.target.checked })
+                }
+              />
+              Ctrl 2回押しで呼び出す
+            </label>
+            <label className="hotkey-interval">
+              <span>2回押しの間隔</span>
+              <input
+                type="range"
+                min={DOUBLE_CTRL_INTERVAL_MIN}
+                max={DOUBLE_CTRL_INTERVAL_MAX}
+                step={DOUBLE_CTRL_INTERVAL_STEP}
+                value={hotkeySettings.doubleCtrlIntervalMs}
+                disabled={!hotkeySettings.doubleCtrlEnabled}
+                onChange={(e) =>
+                  updateDoubleCtrl({ doubleCtrlIntervalMs: Number(e.target.value) })
+                }
+                aria-label="Ctrl 2回押しとみなす間隔（ミリ秒）"
+              />
+              <span className="hotkey-interval-value">
+                {hotkeySettings.doubleCtrlIntervalMs}ms
+              </span>
+            </label>
+            <p className="settings-note">
+              短くすると誤爆が減り、長くするとゆっくり押しても反応します（既定400ms）。
+            </p>
           </div>
           <div className="settings-group">
             <span className="settings-label">バックアップ</span>
@@ -1406,7 +2028,17 @@ export default function ClipboardHistory() {
           <div className="settings-group">
             <span className="settings-label">キー操作一覧</span>
             <dl className="key-list">
-              <div><dt>Ctrl 2回押し</dt><dd>呼び出し（代替 Ctrl+Shift+V）</dd></div>
+              {hotkeySettings.doubleCtrlEnabled ? (
+                <div>
+                  <dt>Ctrl 2回押し</dt>
+                  <dd>呼び出し（代替 {hotkeyLabel(hotkeySettings.summon)}）</dd>
+                </div>
+              ) : (
+                <div>
+                  <dt>{hotkeyLabel(hotkeySettings.summon)}</dt>
+                  <dd>呼び出し</dd>
+                </div>
+              )}
               <div><dt>↑↓ / Enter</dt><dd>選んで貼り付け（設定でコピーのみに変更可）</dd></div>
               <div><dt>Alt+Enter / Alt+クリック</dt><dd>自動貼り付けを逆転</dd></div>
               <div><dt>Alt+1〜9・a〜z</dt><dd>その行を即選択</dd></div>
@@ -1499,6 +2131,10 @@ export default function ClipboardHistory() {
             rows={4}
             aria-label="定型文の本文"
           />
+          <p className="snippet-macro-help">
+            マクロは貼る時に展開: {'{{date}}'} {'{{date+1d:yyyy/MM/dd HH:mm}}'}{' '}
+            {'{{clipboard}}'} {'{{fifo}}'} {'{{fifo:rest}}'}
+          </p>
           <div className="snippet-editor-row">
             <button type="button" className="snippet-save" onClick={saveEditing}>
               {editingId === 'new' ? '追加する' : '保存'}
@@ -1730,7 +2366,9 @@ export default function ClipboardHistory() {
               <p>{emptyMessage}</p>
               {items.length === 0 && (
                 <p className="empty-keys">
-                  Ctrl 2回押しで呼び出し（代替: Ctrl+Shift+V）
+                  {hotkeySettings.doubleCtrlEnabled
+                    ? `Ctrl 2回押しで呼び出し（代替: ${hotkeyLabel(hotkeySettings.summon)}）`
+                    : `${hotkeyLabel(hotkeySettings.summon)} で呼び出し`}
                   <br />
                   タイプで検索 · ↑↓で選んで Enter で貼り付け
                 </p>
@@ -1746,29 +2384,9 @@ export default function ClipboardHistory() {
             type="button"
             className="history-join"
             title="Alt+クリックで自動貼り付けを逆転"
-            onClick={(e) => {
-              const textCount = items.filter(
-                (i) => selected.has(i.id) && i.kind !== 'image',
-              ).length
-              const hiddenCount = [...selected].filter(
-                (id) => !visible.some((i) => i.id === id),
-              ).length
-              const autoPaste = e.altKey ? !autoPasteDefault : autoPasteDefault
-              void copyText(
-                joinForPaste(items, selected),
-                (textCount < selected.size
-                  ? `テキスト${textCount}件をまとめました（画像は除く）`
-                  : `${selected.size}件をまとめました`) +
-                  (hiddenCount > 0 ? `（検索で非表示の${hiddenCount}件を含む）` : ''),
-              ).then(async (copied) => {
-                if (!copied) return // 失敗時は選択を残して再試行できるようにする
-                setSelected(new Set())
-                anchorRef.current = null
-                searchRef.current?.focus()
-                if (autoPaste) await hideAndPaste()
-                else await hideWindow()
-              })
-            }}
+            onClick={(e) =>
+              void joinSelected(e.altKey ? !autoPasteDefault : autoPasteDefault)
+            }
           >
             {selected.size}件をまとめて{autoPasteDefault ? '貼る' : 'コピー'}
           </button>

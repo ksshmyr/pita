@@ -1,3 +1,8 @@
+import {
+  checkAppExcluded,
+  type AppExcludeRule,
+  type ClipboardSource,
+} from './app-exclude'
 import { checkExcluded, type PatternMode } from './exclude'
 
 /**
@@ -9,6 +14,25 @@ import { checkExcluded, type PatternMode } from './exclude'
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+/**
+ * 現在のクリップボードが Windows の secret 形式
+ * （ExcludeClipboardContentFromMonitorProcessing /
+ * CanIncludeInClipboardHistory=0 等）か。Rust側が形式だけを見て判定し、
+ * 内容は読まない。監視イベントはRust側でも止まるが、起動直後の1回や
+ * ポーリングフォールバックでも内容を読む前に捨てられるよう、
+ * 読み取り前にこれを確認する。Web版には形式情報が無いので常に false。
+ * コマンド自体が失敗した場合は従来動作（文字列の除外ルール）に任せる。
+ */
+export async function isClipboardSecret(): Promise<boolean> {
+  if (!isTauri()) return false
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return await invoke<boolean>('clipboard_is_secret')
+  } catch {
+    return false
+  }
 }
 
 export async function readClipboardText(): Promise<string> {
@@ -55,13 +79,19 @@ export interface RecordOptions {
   paused?: boolean
   /** ユーザー追加の除外パターン（1件1パターン） */
   userPatterns?: string[]
-  /** 除外パターンの解釈。平文（部分一致）か正規表現か */
+  /** 除外パターンの解釈。平文（部分一致）か正規表現か。アプリ除外と共有 */
   patternMode?: PatternMode
+  /** アプリ / ウィンドウ単位の除外ルール */
+  appRules?: AppExcludeRule[]
+  /** コピー元（Rust側が取得）。不明なら null / 未指定で素通し */
+  source?: ClipboardSource | null
 }
 
 /**
  * 監視で拾ったテキストを履歴に入れるべきか。
- * 自分のコピーの反響、一時停止中、除外ルール該当を除く。
+ * 自分のコピーの反響、一時停止中、除外ルール該当（文字列・コピー元）を除く。
+ * FIFO/LIFOモード中のコピーもこの判定を通るため、除外アプリからの
+ * コピーは履歴にもキューにも入らない（文字列除外と同じ扱い）。
  */
 export function shouldRecord(
   lastSeen: string | null,
@@ -70,7 +100,20 @@ export function shouldRecord(
 ): boolean {
   if (options.paused) return false
   if (text.trim().length === 0 || text === lastSeen) return false
+  if (checkAppExcluded(options.source, options.appRules, options.patternMode).excluded) {
+    return false
+  }
   return !checkExcluded(text, options.userPatterns, options.patternMode).excluded
+}
+
+/**
+ * 監視で拾った画像を履歴（FIFO中はキュー）に入れるべきか。
+ * 画像には文字列除外が効かないため、一時停止とコピー元除外だけを見る。
+ * 除外アプリのスクリーンショット等が履歴に残る抜け道を塞ぐ。
+ */
+export function shouldRecordImage(options: RecordOptions = {}): boolean {
+  if (options.paused) return false
+  return !checkAppExcluded(options.source, options.appRules, options.patternMode).excluded
 }
 
 export interface ClipboardImage {
@@ -164,4 +207,51 @@ export async function fifoPasteNow(): Promise<void> {
   if (!isTauri()) return
   const { invoke } = await import('@tauri-apps/api/core')
   await invoke('fifo_paste_now')
+}
+
+/**
+ * 呼び出しキー（global-shortcut）をRust側で登録し直す。
+ * 他アプリと競合して登録できない場合は例外を投げる。
+ * そのとき旧キーは登録されたまま残る（Rust側で保証）ので、
+ * 呼び出し側は設定を旧値のままにしてエラーを表示すればよい。
+ * Web版では何もしない（設定は保存され、Windows版で効く）。
+ */
+export async function applySummonHotkey(accelerator: string): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  try {
+    await invoke('set_summon_hotkey', { accelerator })
+  } catch (error) {
+    throw new Error(typeof error === 'string' ? error : '登録に失敗しました', { cause: error })
+  }
+}
+
+/**
+ * キー入力キャプチャ中は現在の呼び出しキーを一時的に外す。
+ * 外さないと、今の組み合わせを押した瞬間にウィンドウが閉じてしまう。
+ * capturing=false で元のキーを登録し直す（取消時）。
+ * 新しいキーを applySummonHotkey で確定した場合はそちらが
+ * 一時停止状態を引き継ぐので、false を呼ぶ必要はない。
+ */
+export async function setSummonHotkeyCapture(capturing: boolean): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  try {
+    await invoke('set_summon_hotkey_capture', { capturing })
+  } catch (error) {
+    throw new Error(
+      typeof error === 'string' ? error : '呼び出しキーの切り替えに失敗しました',
+      { cause: error },
+    )
+  }
+}
+
+/** Ctrl 2回押しの有効/無効と間隔をRust側フックへ伝える。 */
+export async function applyDoubleCtrlSettings(
+  enabled: boolean,
+  intervalMs: number,
+): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('set_double_ctrl', { enabled, intervalMs })
 }

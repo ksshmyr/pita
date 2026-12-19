@@ -46,6 +46,7 @@ double-tap Ctrl to open, type to search, Enter to paste.**
   改行区切りを1行ずつ、に対応
 - まとめ貼り: Ctrl+クリック／Shift+クリック複数選択をコピーした順に連結
 - 定型文: ピン留め、グループ、メモ検索、追加・編集・削除、CSV入出力（UTF-8・Shift_JIS）
+  マクロ（貼る時に展開）: `{{date}}` `{{date+1d:yyyy/MM/dd HH:mm}}` `{{clipboard}}` `{{fifo}}` `{{fifo:rest}}`
 - 除外ルール: パスワードらしい文字列やトークンは既定で記録しない。
   平文・正規表現パターン追加、監視の一時停止（Ctrl+Shift+X）
 - 保存はWindows DPAPIで暗号化。バックアップはパスフレーズ任意の暗号化JSON
