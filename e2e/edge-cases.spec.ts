@@ -65,11 +65,10 @@ test('大量データ: 120件でも表示は25件までで、奥の項目も検�
   })
   await seedHistory(page, seed)
 
-  await expect(page.locator('.search-count')).toHaveText('120件')
+  await expect(page.locator('.search-count')).toHaveText('25/120件')
   await expect(itemTexts(page)).toHaveCount(25)
   await expect(itemTexts(page).first()).toHaveText('項目120 共通メモ')
   await expect(itemTexts(page).last()).toHaveText('項目096 共通メモ')
-  await expect(page.locator('.status-more')).toHaveText('上位25件を表示')
 
   // ↓を押し続けても表示25件の末尾で止まる
   for (let i = 0; i < 30; i++) await page.keyboard.press('ArrowDown')
@@ -82,7 +81,7 @@ test('大量データ: 120件でも表示は25件までで、奥の項目も検�
 
   // 全件に当たる検索でも表示は25件まで
   await page.locator('.history-search').fill('共通メモ')
-  await expect(page.locator('.search-count')).toHaveText('120件')
+  await expect(page.locator('.search-count')).toHaveText('25/120件')
   await expect(itemTexts(page)).toHaveCount(25)
 
   // 部分一致の件数も正しい（項目010〜項目019）
@@ -176,11 +175,12 @@ test('設定の永続化: 並び替え・自動貼り付け既定・表示位置
 
 test('除外パターンの永続化と、不正な正規表現の警告', async ({ page }) => {
   await page.locator('.status-settings').click()
-  await page.getByLabel(/除外パターン/).fill('^社外秘')
+  // 既定は平文モード（そのままの文字で除外）
+  await page.getByLabel(/除外する文字列/).fill('社外秘')
 
   await page.reload()
   await page.locator('.status-settings').click()
-  await expect(page.getByLabel(/除外パターン/)).toHaveValue('^社外秘')
+  await expect(page.getByLabel(/除外する文字列/)).toHaveValue('社外秘')
   await page.keyboard.press('Escape') // 設定を閉じる
   await expect(page.locator('.settings-panel')).toHaveCount(0)
 
@@ -190,8 +190,9 @@ test('除外パターンの永続化と、不正な正規表現の警告', async
   await paste(page, '公開資料')
   await expect(itemTexts(page)).toHaveText(['公開資料'])
 
-  // 壊れた正規表現は警告され、通常の記録は止まらない
+  // 正規表現モードでは壊れた正規表現が警告され、通常の記録は止まらない
   await page.locator('.status-settings').click()
+  await page.getByLabel(/そのままの文字で除外する/).uncheck()
   await page.getByLabel(/除外パターン/).fill('[未閉じ')
   await expect(page.locator('.settings-warning')).toContainText('正規表現として読めない行があります')
   await page.locator('.status-settings').click()
@@ -205,7 +206,7 @@ test('設定の入力欄ではDelete/Enter/↑↓/Alt+数字が履歴操作に�
   await setClipboardSentinel(page)
 
   await page.locator('.status-settings').click()
-  const patterns = page.getByLabel(/除外パターン/)
+  const patterns = page.getByLabel(/除外する文字列/)
   await patterns.fill('abc\ndef')
   await patterns.press('Control+Home')
   await patterns.press('Delete') // 文字の削除であって、行の削除ではない
@@ -301,6 +302,9 @@ test('定型文: 複数追加してメモ・グループで日本語検索しEnt
   await page.locator('.snippet-save').click()
   await expect(page.locator('.history-notice')).toContainText('本文を入力してください')
   await expect(page.locator('.snippet-editor')).toHaveCount(1)
+  // 未保存の変更があるため、1回目の「やめる」では破棄されず警告が出る
+  await page.locator('.snippet-cancel').click()
+  await expect(page.locator('.snippet-editor')).toHaveCount(1)
   await page.locator('.snippet-cancel').click()
   await expect(page.locator('.snippet-editor')).toHaveCount(0)
   await expect(itemTexts(page)).toHaveCount(2)
@@ -380,12 +384,12 @@ test('まとめ選択: 全選択相当→1件解除→Escで全解除→再び�
   await rows.nth(0).click({ modifiers: ['Control'] })
   await rows.nth(3).click({ modifiers: ['Shift'] })
   await expect(page.locator('.history-item.selected')).toHaveCount(4)
-  await expect(page.locator('.history-join')).toHaveText('4件をまとめてコピー')
+  await expect(page.locator('.history-join')).toHaveText('4件をまとめて貼る')
 
   // Ctrl+クリックで1件だけ解除
   await rows.nth(1).click({ modifiers: ['Control'] })
   await expect(page.locator('.history-item.selected')).toHaveCount(3)
-  await expect(page.locator('.history-join')).toHaveText('3件をまとめてコピー')
+  await expect(page.locator('.history-join')).toHaveText('3件をまとめて貼る')
 
   // Escで選択を全解除
   await page.locator('.history-search').click()
@@ -411,7 +415,7 @@ test('Shift+クリック単独（アンカーなし）はコピーせず、そ�
   await page.locator('.history-item').nth(2).click({ modifiers: ['Shift'] })
   await expect(page.locator('.history-item.selected')).toHaveCount(1)
   await expect(page.locator('.history-item.selected .item-text')).toHaveText('甲のメモ')
-  await expect(page.locator('.history-join')).toHaveText('1件をまとめてコピー')
+  await expect(page.locator('.history-join')).toHaveText('1件をまとめて貼る')
   // コピーも並び替えも起きていない
   await expect.poll(() => clipboardText(page)).toBe('番兵テキスト')
   await expect(itemTexts(page)).toHaveText(['丙のメモ', '乙のメモ', '甲のメモ'])
@@ -510,13 +514,13 @@ test('選択中の行を消すと選択数が減り、検索中のDeleteは検�
   const rows = page.locator('.history-item')
   await rows.nth(0).click({ modifiers: ['Control'] })
   await rows.nth(1).click({ modifiers: ['Control'] })
-  await expect(page.locator('.history-join')).toHaveText('2件をまとめてコピー')
+  await expect(page.locator('.history-join')).toHaveText('2件をまとめて貼る')
 
   // 選択中の行を×で消すと、まとめコピーの件数からも外れる
   await rows.nth(0).hover()
   await rows.nth(0).locator('.delete-button').click()
   await expect(itemTexts(page)).toHaveText(['乙メモ', '甲メモ'])
-  await expect(page.locator('.history-join')).toHaveText('1件をまとめてコピー')
+  await expect(page.locator('.history-join')).toHaveText('1件をまとめて貼る')
   await page.keyboard.press('Escape')
   await expect(page.locator('.join-actions')).toHaveCount(0)
 

@@ -684,3 +684,201 @@ button:active {
 .search-count {
   font-variant-numeric: tabular-nums;
 }
+
+/* --- ux-review: 厳しめレビュー対応（2026-12-19） --- */
+.clipboard-history {
+  --pita-input-border: #8a8f96;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (prefers-color-scheme: dark) {
+  .clipboard-history {
+    --pita-input-border: #6b7280;
+  }
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+/* 初回ヒント（段階的開示） */
+.first-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  background: var(--pita-accent-soft);
+  border-bottom: 1px solid var(--pita-border);
+  color: var(--pita-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.first-hint span {
+  flex: 1;
+}
+.first-hint-close {
+  flex: none;
+  min-width: 28px;
+  min-height: 28px;
+  border: none;
+  background: none;
+  color: var(--pita-muted);
+  font-size: 16px;
+  cursor: pointer;
+  border-radius: 6px;
+}
+/* カーソル行のメタ・アクションはコントラスト不足（4.14/4.05:1）だったため一段濃く */
+.history-item.cursor .item-meta,
+.history-item.cursor .pin-button,
+.history-item.cursor .edit-button,
+.history-item.cursor .delete-button,
+.history-item.cursor .select-button {
+  color: var(--pita-muted);
+}
+.history-item.cursor .pin-button.on,
+.history-item.cursor .select-button.on {
+  color: var(--pita-accent);
+}
+/* 入力欄の境界を3:1以上に */
+.patterns-input,
+.snippet-field,
+.snippet-body {
+  border-color: var(--pita-input-border);
+}
+input:focus-visible {
+  outline: 2px solid var(--pita-accent);
+  outline-offset: 1px;
+}
+/* ターゲットサイズ: 最低28px級へ */
+.search-clear {
+  min-width: 28px;
+  min-height: 28px;
+}
+.status-settings {
+  min-width: 30px;
+  min-height: 30px;
+}
+.status-sort {
+  min-height: 26px;
+  padding: 3px 12px;
+}
+.settings-row,
+.position-option {
+  min-height: 26px;
+}
+.pin-button,
+.edit-button,
+.delete-button,
+.select-button {
+  min-width: 30px;
+  min-height: 30px;
+}
+.select-button {
+  border: none;
+  background: none;
+  color: var(--pita-faint);
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 2px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.select-button:hover {
+  background: var(--pita-accent-soft);
+  color: var(--pita-text);
+}
+.select-button.on {
+  color: var(--pita-accent);
+  font-weight: 700;
+}
+/* 選択済み行はアクション（✓）を常に見せる */
+.history-item.selected .item-actions {
+  visibility: visible;
+  opacity: 1;
+}
+/* 検索一致ハイライト */
+.history-item mark {
+  background: rgba(250, 204, 21, 0.45);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+@media (prefers-color-scheme: dark) {
+  .history-item mark {
+    background: rgba(250, 204, 21, 0.32);
+  }
+}
+/* まとめ選択の解除ボタン */
+.join-clear {
+  flex: none;
+  padding: 9px 12px;
+  border: 1px solid var(--pita-border);
+  border-radius: 8px;
+  background: var(--pita-surface);
+  color: var(--pita-muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+/* hoverフィードバック */
+.snippet-add:hover,
+.snippet-save:hover,
+.queue-paste:hover,
+.history-join:hover {
+  filter: brightness(1.08);
+}
+.queue-button:hover,
+.history-fifo:hover,
+.join-clear:hover,
+.snippet-cancel:hover,
+.status-sort:hover {
+  background: var(--pita-accent-soft);
+}
+.search-clear:hover,
+.status-settings:hover,
+.first-hint-close:hover {
+  color: var(--pita-text);
+  background: var(--pita-accent-soft);
+  border-radius: 6px;
+}
+/* スクロールの巻き込み防止 */
+.history-list,
+.settings-panel {
+  overscroll-behavior: contain;
+}
+/* Windowsハイコントラスト（forced-colors）でもカーソル・選択が分かるように */
+@media (forced-colors: active) {
+  .history-item.cursor {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .history-item.selected {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+  .history-item mark {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+/* 検索欄は下線がフォーカス表示。二重枠にしない */
+.history-search:focus-visible {
+  outline: none;
+}
+/* アクション列は本文を圧迫しすぎない幅に（24px基準は満たす） */
+.pin-button,
+.edit-button,
+.delete-button,
+.select-button {
+  min-width: 27px;
+  min-height: 28px;
+}
+.item-actions {
+  gap: 0;
+}

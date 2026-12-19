@@ -1,6 +1,6 @@
 .update-banner {
   position: fixed;
-  top: 8px;
+  bottom: 48px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 50;
@@ -21,8 +21,9 @@
 .update-banner-action {
   border: none;
   border-radius: 999px;
-  padding: 4px 10px;
-  background: #e8590c;
+  padding: 6px 12px;
+  min-height: 28px;
+  background: #c2410c;
   color: #fff;
   font-size: 12px;
   cursor: pointer;
@@ -39,7 +40,9 @@
   color: inherit;
   font-size: 14px;
   line-height: 1;
-  padding: 2px 4px;
+  padding: 4px 8px;
+  min-width: 28px;
+  min-height: 28px;
   cursor: pointer;
   opacity: 0.7;
 }

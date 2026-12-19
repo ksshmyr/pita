@@ -29,7 +29,7 @@ import {
   writeClipboardImage,
   writeClipboardText,
 } from '../lib/clipboard'
-import { checkExcluded, invalidPatterns } from '../lib/exclude'
+import { checkExcluded, invalidPatterns, type PatternMode } from '../lib/exclude'
 import {
   DISPLAY_POSITION_LABELS,
   DISPLAY_POSITION_MODES,
@@ -71,6 +71,9 @@ const PAUSED_KEY = 'pita-paused'
 const PATTERNS_KEY = 'pita-exclude-patterns'
 const POSITION_KEY = 'pita-display-position'
 const AUTO_PASTE_KEY = 'pita-auto-paste'
+const PATTERN_MODE_KEY = 'pita-pattern-mode'
+const HINT_KEY = 'pita-first-hint'
+const USE_COUNT_KEY = 'pita-use-count'
 
 function loadDisplayPosition(): DisplayPositionMode {
   const saved = localStorage.getItem(POSITION_KEY)
@@ -80,6 +83,37 @@ function loadDisplayPosition(): DisplayPositionMode {
 function loadSortMode(): SortMode {
   const saved = localStorage.getItem(SORT_KEY)
   return SORT_MODES.includes(saved as SortMode) ? (saved as SortMode) : 'recent'
+}
+
+/** 検索キーワードの一致箇所を <mark> で示す。なぜ当たったか一目で分かるように。 */
+function Highlighted({ text, query }: { text: string; query: string }) {
+  const keywords = query.normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean)
+  if (keywords.length === 0) return <>{text}</>
+  const lower = text.normalize('NFKC').toLowerCase()
+  const parts: { str: string; hit: boolean }[] = []
+  let i = 0
+  while (i < text.length) {
+    let hitLen = 0
+    for (const kw of keywords) {
+      if (lower.startsWith(kw, i)) hitLen = Math.max(hitLen, kw.length)
+    }
+    if (hitLen > 0) {
+      parts.push({ str: text.slice(i, i + hitLen), hit: true })
+      i += hitLen
+    } else {
+      const last = parts[parts.length - 1]
+      if (last && !last.hit) last.str += text[i]
+      else parts.push({ str: text[i], hit: false })
+      i += 1
+    }
+  }
+  return (
+    <>
+      {parts.map((part, idx) =>
+        part.hit ? <mark key={idx}>{part.str}</mark> : <span key={idx}>{part.str}</span>,
+      )}
+    </>
+  )
 }
 
 /**
@@ -117,6 +151,21 @@ export default function ClipboardHistory() {
     useState<DisplayPositionMode>(loadDisplayPosition)
   const [queue, setQueue] = useState<FifoQueue | null>(null)
   const [backupPassphrase, setBackupPassphrase] = useState('')
+  // 除外パターンの解釈。既存パターンがある人は従来どおり正規表現、
+  // 新規の人は平文（部分一致）が既定。
+  const [patternMode, setPatternMode] = useState<PatternMode>(() => {
+    const saved = localStorage.getItem(PATTERN_MODE_KEY)
+    if (saved === 'plain' || saved === 'regex') return saved
+    return localStorage.getItem(PATTERNS_KEY) ? 'regex' : 'plain'
+  })
+  // 初回ヒント: 閉じるか、5回使ったら消える段階的開示
+  const [showHint, setShowHint] = useState(
+    () =>
+      localStorage.getItem(HINT_KEY) !== 'done' &&
+      Number(localStorage.getItem(USE_COUNT_KEY) ?? 0) < 5,
+  )
+  const [discardArmed, setDiscardArmed] = useState(false)
+  const editorSnapshotRef = useRef('')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const csvInputRef = useRef<HTMLInputElement>(null)
   const editTextRef = useRef<HTMLTextAreaElement>(null)
@@ -132,13 +181,16 @@ export default function ClipboardHistory() {
     () => patternsText.split('\n').map((line) => line.trim()).filter(Boolean),
     [patternsText],
   )
-  const badPatterns = useMemo(() => invalidPatterns(userPatterns), [userPatterns])
+  const badPatterns = useMemo(
+    () => (patternMode === 'regex' ? invalidPatterns(userPatterns) : []),
+    [userPatterns, patternMode],
+  )
 
   // 監視コールバックから最新の設定を読むための参照
-  const recordOptionsRef = useRef({ paused, userPatterns })
+  const recordOptionsRef = useRef({ paused, userPatterns, patternMode })
   useEffect(() => {
-    recordOptionsRef.current = { paused, userPatterns }
-  }, [paused, userPatterns])
+    recordOptionsRef.current = { paused, userPatterns, patternMode }
+  }, [paused, userPatterns, patternMode])
 
   const flash = (message: string, keepUndo = false) => {
     if (!keepUndo) setUndoRemoved(null)
@@ -200,6 +252,9 @@ export default function ClipboardHistory() {
   useEffect(() => {
     localStorage.setItem(AUTO_PASTE_KEY, autoPasteDefault ? '1' : '0')
   }, [autoPasteDefault])
+  useEffect(() => {
+    localStorage.setItem(PATTERN_MODE_KEY, patternMode)
+  }, [patternMode])
 
   useEffect(() => {
     if (editingId !== null) editTextRef.current?.focus()
@@ -209,6 +264,26 @@ export default function ClipboardHistory() {
     searchRef.current?.focus()
     const timer = window.setInterval(() => setNow(Date.now()), 60000)
     return () => window.clearInterval(timer)
+  }, [])
+
+  // 呼び出し直し（ウィンドウ再フォーカス）では前回の検索・選択を残さない。
+  // 残ると「開いたら絞り込まれたまま」で往復が予測できなくなる。
+  // 編集中・設定表示中は作業を壊さないため触らない。
+  const busyRef = useRef({ editingId, showSettings })
+  useEffect(() => {
+    busyRef.current = { editingId, showSettings }
+  }, [editingId, showSettings])
+  useEffect(() => {
+    const onFocus = () => {
+      if (busyRef.current.editingId !== null || busyRef.current.showSettings) return
+      setQuery('')
+      setSelected(new Set())
+      setCursor(0)
+      anchorRef.current = null
+      searchRef.current?.focus()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [])
 
   const filtered = useMemo(
@@ -340,6 +415,9 @@ export default function ClipboardHistory() {
     // 使った項目は先頭へ移るので、カーソルも先頭へ追従させる。
     // 残すと次にEnterしたとき別の項目をコピーしてしまう（E2Eで発見）。
     setCursor(0)
+    const uses = Number(localStorage.getItem(USE_COUNT_KEY) ?? 0) + 1
+    localStorage.setItem(USE_COUNT_KEY, String(uses))
+    if (uses >= 5) setShowHint(false)
     setItems((prev) =>
       item.kind === 'image' && item.imageDataUrl
         ? addImageToHistory(prev, {
@@ -365,7 +443,11 @@ export default function ClipboardHistory() {
       flash('監視は一時停止中です')
       return
     }
-    if (checkExcluded(text, userPatterns).excluded) {
+    if (isTauri() && (event.target as HTMLElement) === searchRef.current) {
+      // デスクトップ版は監視で履歴に入る。検索欄への貼り付けは検索として通す
+      return
+    }
+    if (checkExcluded(text, userPatterns, patternMode).excluded) {
       flash('除外ルールに当たるため記録しませんでした')
       return
     }
@@ -394,7 +476,7 @@ export default function ClipboardHistory() {
     setCursor((prev) => Math.max(0, Math.min(prev, visible.length - 2)))
     anchorRef.current = null // 行がずれるので範囲選択のアンカーは捨てる
     setUndoRemoved(removed)
-    flash('1件削除しました', true)
+    flash('1件削除しました（Ctrl+Zで元に戻す）', true)
     searchRef.current?.focus()
   }
 
@@ -435,6 +517,8 @@ export default function ClipboardHistory() {
     setEditGroup(item.group ?? '')
     setEditNote(item.note ?? '')
     setEditText(item.text)
+    editorSnapshotRef.current = JSON.stringify([item.group ?? '', item.note ?? '', item.text])
+    setDiscardArmed(false)
   }
 
   const startNewSnippet = () => {
@@ -442,6 +526,22 @@ export default function ClipboardHistory() {
     setEditGroup('')
     setEditNote('')
     setEditText('')
+    editorSnapshotRef.current = JSON.stringify(['', '', ''])
+    setDiscardArmed(false)
+  }
+
+  /** 未保存の変更があるときは、Esc/やめる の1回目では破棄しない */
+  const closeEditor = () => {
+    const dirty =
+      JSON.stringify([editGroup, editNote, editText]) !== editorSnapshotRef.current
+    if (dirty && !discardArmed) {
+      setDiscardArmed(true)
+      flash('変更があります。もう一度Escで破棄します')
+      return
+    }
+    setDiscardArmed(false)
+    setEditingId(null)
+    searchRef.current?.focus()
   }
 
   const saveEditing = () => {
@@ -563,43 +663,83 @@ export default function ClipboardHistory() {
     }
   }
 
-  const cycleSortMode = () => {
-    const next = SORT_MODES[(SORT_MODES.indexOf(sortMode) + 1) % SORT_MODES.length]
+  const cycleSortMode = (dir: 1 | -1 = 1) => {
+    const next =
+      SORT_MODES[(SORT_MODES.indexOf(sortMode) + dir + SORT_MODES.length) % SORT_MODES.length]
     setSortMode(next)
     setCursor(0)
     anchorRef.current = null // 並びが変わるので範囲選択のアンカーは捨てる
+    flash(`並び替え: ${SORT_LABELS[next]}`)
   }
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
+    // IME変換中は確定Enter・候補矢印・取消Escを横取りしない（日本語入力が主用途）
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
     const inEditor = editingId !== null
-    // 設定・定型文エディタの入力欄では通常の文字編集を通す。
-    // ここを通さないと、除外パターン欄のDeleteで行が消えたり、
-    // Enter/Alt+数字でコピーが走ったりする（検索欄だけが履歴操作の対象）。
     const target = event.target as HTMLElement
+    const inSearch = target === searchRef.current
     const inTextField =
       target.closest('textarea, select') !== null ||
       (target instanceof HTMLInputElement &&
-        target !== searchRef.current &&
+        !inSearch &&
         ['text', 'password', 'search', ''].includes(target.type))
     const pauseToggle =
       event.key.toLowerCase() === 'x' && event.ctrlKey && event.shiftKey
+    const settingsToggle = event.key === ',' && (event.ctrlKey || event.metaKey)
+    if (settingsToggle && !inEditor) {
+      event.preventDefault()
+      setShowSettings((prev) => {
+        if (prev) searchRef.current?.focus()
+        return !prev
+      })
+      return
+    }
     if (inTextField && !pauseToggle) {
       if (event.key === 'Escape') {
-        if (inEditor) setEditingId(null)
-        else if (showSettings) setShowSettings(false)
-        searchRef.current?.focus()
+        if (inEditor) closeEditor()
+        else if (showSettings) {
+          setShowSettings(false)
+          searchRef.current?.focus()
+        }
       }
       return
     }
-    if (event.key === 'Tab' && !inEditor) {
-      event.preventDefault()
-      cycleSortMode()
-    } else if (event.key.toLowerCase() === 'x' && event.ctrlKey && event.shiftKey) {
+    if (pauseToggle) {
       event.preventDefault()
       setPaused((prev) => {
         flash(prev ? '監視を再開しました' : '監視を一時停止しました')
         return !prev
       })
+      return
+    }
+    // ここから先の履歴操作は検索欄フォーカス時だけ。
+    // ボタン上のEnter/Delete/矢印を横取りすると誤貼り付けになる。
+    if (!inSearch) {
+      if (event.key === 'Escape' && showSettings) {
+        setShowSettings(false)
+        searchRef.current?.focus()
+      } else if (event.key === 'Escape' && inEditor) {
+        closeEditor()
+      }
+      return
+    }
+    if (event.key === 'Tab' && !inEditor && !showSettings) {
+      // Tabは検索欄からだけ並び替えに使う。設定表示中は通常の移動に戻す
+      event.preventDefault()
+      cycleSortMode(event.shiftKey ? -1 : 1)
+    } else if (event.key === 'F2' && !inEditor) {
+      const item = visible[safeCursor]
+      if (item) {
+        event.preventDefault()
+        startEditing(item)
+      }
+    } else if (event.key === ' ' && (event.ctrlKey || event.metaKey) && !inEditor) {
+      const item = visible[safeCursor]
+      if (item) {
+        event.preventDefault()
+        anchorRef.current = safeCursor
+        toggleSelected(item)
+      }
     } else if (event.key.toLowerCase() === 'p' && (event.ctrlKey || event.metaKey) && !inEditor) {
       const item = visible[safeCursor]
       if (item) {
@@ -631,15 +771,27 @@ export default function ClipboardHistory() {
       event.key.toLowerCase() === 'z' &&
       (event.ctrlKey || event.metaKey) &&
       undoRemoved &&
+      !query &&
+      !inEditor
+    ) {
+      // 検索中は文字のundoを優先する
+      event.preventDefault()
+      undoDelete()
+    } else if (
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp' ||
+        event.key === 'PageDown' || event.key === 'PageUp') &&
       !inEditor
     ) {
       event.preventDefault()
-      undoDelete()
-    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !inEditor) {
+      const delta =
+        event.key === 'ArrowDown' ? 1
+        : event.key === 'ArrowUp' ? -1
+        : event.key === 'PageDown' ? 10
+        : -10
+      setCursor(moveSelection(safeCursor, delta, visible.length))
+    } else if ((event.key === 'Home' || event.key === 'End') && !query && !inEditor) {
       event.preventDefault()
-      setCursor(
-        moveSelection(safeCursor, event.key === 'ArrowDown' ? 1 : -1, visible.length),
-      )
+      setCursor(event.key === 'Home' ? 0 : Math.max(0, visible.length - 1))
     } else if (
       event.key.toLowerCase() === 'z' &&
       (event.ctrlKey || event.metaKey) &&
@@ -660,14 +812,15 @@ export default function ClipboardHistory() {
       }
     } else if (event.key === 'Escape') {
       if (inEditor) {
-        setEditingId(null)
-        searchRef.current?.focus()
+        closeEditor()
       } else if (showSettings) {
         setShowSettings(false)
-      } else if (query || selected.size > 0) {
+        searchRef.current?.focus()
+      } else if (query) {
         setQuery('')
-        setSelected(new Set())
         setCursor(0)
+      } else if (selected.size > 0) {
+        setSelected(new Set())
       } else if (queue) {
         setQueue(null)
         flash('FIFOを終了しました')
@@ -685,16 +838,33 @@ export default function ClipboardHistory() {
         : null
 
   return (
-    <section className="clipboard-history" onPaste={handlePaste} onKeyDown={handleKeyDown}>
+    <main
+      className="clipboard-history"
+      aria-label="クリップボード履歴"
+      aria-busy={!loaded}
+      onPaste={handlePaste}
+      onKeyDown={handleKeyDown}
+    >
+      <h1 className="visually-hidden">pita クリップボード履歴</h1>
       <header className="search-bar">
         <span className="search-icon" aria-hidden="true">⌕</span>
         <input
           ref={searchRef}
           className="history-search"
           type="text"
+          name="history-search"
+          autoComplete="off"
+          spellCheck={false}
+          enterKeyHint="search"
           placeholder="検索（タイプで絞り込み）"
           value={query}
           onChange={(e) => { setQuery(e.target.value); setCursor(0); anchorRef.current = null }}
+          role="combobox"
+          aria-expanded={visible.length > 0}
+          aria-controls="history-listbox"
+          aria-activedescendant={
+            visible[safeCursor] ? `history-option-${visible[safeCursor].id}` : undefined
+          }
           aria-label="履歴を検索"
         />
         {query && (
@@ -707,11 +877,36 @@ export default function ClipboardHistory() {
             ×
           </button>
         )}
-        <span className="search-count">{filtered.length}件</span>
+        <span className="search-count">
+          {filtered.length > visible.length
+            ? `${visible.length}/${filtered.length}件`
+            : `${filtered.length}件`}
+        </span>
       </header>
 
+      {showHint && (
+        <div className="first-hint">
+          <span>
+            タイプで検索 · ↑↓+Enterで貼る · Ctrl+クリック／行の＋でまとめ選択 ·
+            ⚙（Ctrl+,）にキー操作一覧
+          </span>
+          <button
+            type="button"
+            className="first-hint-close"
+            aria-label="ヒントを閉じる"
+            onClick={() => {
+              localStorage.setItem(HINT_KEY, 'done')
+              setShowHint(false)
+              searchRef.current?.focus()
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {queue && fifoCurrent(queue) && (
-        <div className="queue-bar" role="status">
+        <div className="queue-bar">
           <span className="queue-label">
             FIFO 次（残り{fifoRemaining(queue)}件）: {fifoPreview(fifoCurrent(queue)!)}
           </span>
@@ -738,7 +933,7 @@ export default function ClipboardHistory() {
       )}
 
       {showSettings && (
-        <div className="settings-panel">
+        <div className="settings-panel" id="settings-panel" aria-label="除外と監視の設定">
           <label className="settings-row">
             <input
               type="checkbox"
@@ -757,18 +952,34 @@ export default function ClipboardHistory() {
           </label>
           <p className="settings-note">
             パスワードらしい文字列・トークン・秘密鍵・6桁コードは、既定で記録しません。
-            追加で除外したいものは、正規表現を1行に1つ書いてください。
+            追加で除外したいものは1行に1つ書いてください。
           </p>
+          <label className="settings-row">
+            <input
+              type="checkbox"
+              checked={patternMode === 'plain'}
+              onChange={(e) => setPatternMode(e.target.checked ? 'plain' : 'regex')}
+            />
+            そのままの文字で除外する（オフで正規表現）
+          </label>
           <textarea
             className="patterns-input"
             value={patternsText}
             onChange={(e) => setPatternsText(e.target.value)}
-            placeholder={'例: ^社外秘\n例: 顧客コード.*'}
+            placeholder={
+              patternMode === 'plain' ? '例: 社外秘\n例: 顧客コード' : '例: ^社外秘\n例: 顧客コード.*'
+            }
             rows={3}
-            aria-label="除外パターン（正規表現、1行に1つ）"
+            aria-label={
+              patternMode === 'plain'
+                ? '除外する文字列（1行に1つ）'
+                : '除外パターン（正規表現、1行に1つ）'
+            }
+            aria-invalid={badPatterns.length > 0 || undefined}
+            aria-describedby={badPatterns.length > 0 ? 'patterns-warning' : undefined}
           />
           {badPatterns.length > 0 && (
-            <p className="settings-warning">
+            <p className="settings-warning" id="patterns-warning">
               正規表現として読めない行があります: {badPatterns.join(' / ')}
             </p>
           )}
@@ -799,6 +1010,8 @@ export default function ClipboardHistory() {
             <input
               className="patterns-input"
               type="password"
+              name="backup-passphrase"
+              autoComplete="new-password"
               value={backupPassphrase}
               onChange={(e) => setBackupPassphrase(e.target.value)}
               placeholder="パスフレーズ（任意）"
@@ -836,7 +1049,10 @@ export default function ClipboardHistory() {
               <div><dt>↑↓ / Enter</dt><dd>選んで貼り付け（設定でコピーのみに変更可）</dd></div>
               <div><dt>Alt+Enter / Alt+クリック</dt><dd>自動貼り付けを逆転</dd></div>
               <div><dt>Alt+1〜9・a〜z</dt><dd>その行を即選択</dd></div>
-              <div><dt>Ctrl/Shift+クリック</dt><dd>まとめ選択</dd></div>
+              <div><dt>Ctrl/Shift+クリック</dt><dd>まとめ選択（行の＋ボタン、Ctrl+Spaceでも）</dd></div>
+              <div><dt>PageUp/PageDown</dt><dd>10件ずつ移動（Home/Endで先頭/末尾）</dd></div>
+              <div><dt>F2</dt><dd>カーソル行を定型文として編集</dd></div>
+              <div><dt>Ctrl+,</dt><dd>設定の開閉</dd></div>
               <div><dt>Tab</dt><dd>新しい順 / よく使う順 / 定型文</dd></div>
               <div><dt>Ctrl+P</dt><dd>定型文にピン留め</dd></div>
               <div><dt>✎ / 定型文ビュー</dt><dd>定型文の追加・編集・CSV入出力</dd></div>
@@ -887,8 +1103,8 @@ export default function ClipboardHistory() {
               type="text"
               placeholder="グループ（例: 連絡）"
               value={editGroup}
-              onChange={(e) => setEditGroup(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') saveEditing() }}
+              onChange={(e) => { setEditGroup(e.target.value); setDiscardArmed(false) }}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) saveEditing() }}
               list="snippet-groups"
               aria-label="定型文のグループ"
             />
@@ -902,8 +1118,8 @@ export default function ClipboardHistory() {
               type="text"
               placeholder="メモ（検索対象）"
               value={editNote}
-              onChange={(e) => setEditNote(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') saveEditing() }}
+              onChange={(e) => { setEditNote(e.target.value); setDiscardArmed(false) }}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) saveEditing() }}
               aria-label="定型文のメモ"
             />
           </div>
@@ -912,7 +1128,7 @@ export default function ClipboardHistory() {
             className="snippet-body"
             placeholder="定型文の本文（Ctrl+Enterで保存）"
             value={editText}
-            onChange={(e) => setEditText(e.target.value)}
+            onChange={(e) => { setEditText(e.target.value); setDiscardArmed(false) }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) saveEditing()
             }}
@@ -923,11 +1139,7 @@ export default function ClipboardHistory() {
             <button type="button" className="snippet-save" onClick={saveEditing}>
               {editingId === 'new' ? '追加する' : '保存'}
             </button>
-            <button
-              type="button"
-              className="snippet-cancel"
-              onClick={() => { setEditingId(null); searchRef.current?.focus() }}
-            >
+            <button type="button" className="snippet-cancel" onClick={closeEditor}>
               やめる
             </button>
             {editingId !== 'new' && (
@@ -944,16 +1156,25 @@ export default function ClipboardHistory() {
         </div>
       )}
 
-      <ul className="history-list" ref={listRef}>
+      <ul
+        className="history-list"
+        ref={listRef}
+        id="history-listbox"
+        role="listbox"
+        aria-label="履歴"
+        aria-multiselectable="true"
+      >
         {visible.map((item, index) => {
           const showGroupHeader =
             sortMode === 'snippets' &&
             (index === 0 || (visible[index - 1].group ?? '') !== (item.group ?? ''))
           const lines = item.text.split('\n').length
           return (
-            <li key={item.id}>
+            <li key={item.id} role="presentation">
               {showGroupHeader && (
-                <div className="group-header">{item.group || 'グループなし'}</div>
+                <div className="group-header" aria-hidden="true">
+                  {item.group || 'グループなし'}
+                </div>
               )}
               <div
                 className={[
@@ -967,9 +1188,18 @@ export default function ClipboardHistory() {
                 onClick={(e) => handleItemClick(e, item, index)}
                 onMouseEnter={() => setCursor(index)}
                 title={item.kind === 'image' ? '画像' : item.text}
-                role="button"
-                tabIndex={-1}
-                aria-current={index === safeCursor || undefined}
+                id={`history-option-${item.id}`}
+                role="option"
+                aria-selected={selected.has(item.id)}
+                aria-posinset={index + 1}
+                aria-setsize={visible.length}
+                aria-label={
+                  item.kind === 'image'
+                    ? `画像 ${item.imageWidth}×${item.imageHeight}`
+                    : [item.group, item.note, item.text.split('\n')[0]]
+                        .filter(Boolean)
+                        .join('、') + (item.pinned ? '（定型文）' : '')
+                }
               >
                 <span className="quick-key" title={`Alt+${quickKeyForIndex(index)} で即選択`} aria-hidden="true">
                   {quickKeyForIndex(index)}
@@ -983,7 +1213,9 @@ export default function ClipboardHistory() {
                       </span>
                     </span>
                   ) : (
-                    <span className="item-text">{item.text.split('\n')[0]}</span>
+                    <span className="item-text">
+                      <Highlighted text={item.text.split('\n')[0]} query={query} />
+                    </span>
                   )}
                   {index === safeCursor && lines > 1 && (
                     <span className="item-preview">
@@ -992,7 +1224,10 @@ export default function ClipboardHistory() {
                   )}
                   {(item.note || (item.group && sortMode !== 'snippets')) && (
                     <span className="item-note">
-                      {[item.group, item.note].filter(Boolean).join(' · ')}
+                      <Highlighted
+                        text={[item.group, item.note].filter(Boolean).join(' · ')}
+                        query={query}
+                      />
                     </span>
                   )}
                 </span>
@@ -1004,22 +1239,49 @@ export default function ClipboardHistory() {
                 <span className="item-actions">
                   <button
                     type="button"
+                    tabIndex={-1}
+                    className={`select-button${selected.has(item.id) ? ' on' : ''}`}
+                    title={
+                      selected.has(item.id)
+                        ? 'まとめ選択を外す'
+                        : 'まとめ選択に入れる（Ctrl+クリックでも）'
+                    }
+                    aria-label={`「${item.text.split('\n')[0].slice(0, 20)}」をまとめ選択${
+                      selected.has(item.id) ? 'から外す' : 'に入れる'
+                    }`}
+                    aria-pressed={selected.has(item.id)}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      anchorRef.current = index
+                      toggleSelected(item)
+                      searchRef.current?.focus()
+                    }}
+                  >
+                    {selected.has(item.id) ? '✓' : '＋'}
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
                     className={`pin-button${item.pinned ? ' on' : ''}`}
                     title={item.pinned ? 'ピン留めを外す (Ctrl+P)' : '定型文にピン留め (Ctrl+P)'}
-                    aria-label={item.pinned ? 'ピン留めを外す' : '定型文にピン留め'}
+                    aria-label={`「${item.text.split('\n')[0].slice(0, 20)}」のピン留めを${
+                      item.pinned ? '外す' : '付ける'
+                    }`}
                     onClick={(e) => {
                       e.stopPropagation()
                       setItems((prev) => togglePin(prev, item.id))
                       flash(item.pinned ? 'ピン留めを外しました' : '定型文にピン留めしました')
+                      searchRef.current?.focus()
                     }}
                   >
                     {item.pinned ? '★' : '☆'}
                   </button>
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="edit-button"
-                    title="定型文として編集（本文・グループ・メモ）"
-                    aria-label="定型文として編集"
+                    title="定型文として編集（F2）"
+                    aria-label={`「${item.text.split('\n')[0].slice(0, 20)}」を定型文として編集`}
                     onClick={(e) => {
                       e.stopPropagation()
                       startEditing(item)
@@ -1029,9 +1291,10 @@ export default function ClipboardHistory() {
                   </button>
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="delete-button"
                     title="この行を削除（Delete・元に戻せます）"
-                    aria-label="この行を削除"
+                    aria-label={`「${item.text.split('\n')[0].slice(0, 20)}」を削除`}
                     onClick={(e) => {
                       e.stopPropagation()
                       deleteItem(item)
@@ -1051,7 +1314,9 @@ export default function ClipboardHistory() {
 
       {visible.length === 0 && (
         <div className="empty-state">
-          {query ? (
+          {!loaded ? (
+            <p>読み込み中…</p>
+          ) : query ? (
             <>
               <p>「{query}」に当たるものはありません。</p>
               <p className="empty-hint">Escで検索をクリア</p>
@@ -1073,32 +1338,49 @@ export default function ClipboardHistory() {
 
       {selected.size > 0 && (
         <div className="join-actions">
-        <button
-          type="button"
-          className="history-join"
-          onClick={() => {
-            const textCount = items.filter(
-              (i) => selected.has(i.id) && i.kind !== 'image',
-            ).length
-            void copyText(
-              joinForPaste(items, selected),
-              textCount < selected.size
-                ? `テキスト${textCount}件をまとめてコピーしました（画像は除く）`
-                : `${selected.size}件をまとめてコピーしました`,
-            )
-            setSelected(new Set())
-          }}
-        >
-          {selected.size}件をまとめてコピー
-        </button>
-        <button
-          type="button"
-          className="history-fifo"
-          onClick={startQueue}
-          title="コピーした順に1件ずつ貼ります。貼るたびに呼び出し直してEnter、Ctrl+Zで1件戻せます"
-        >
-          FIFOで1件ずつ貼る
-        </button>
+          <button
+            type="button"
+            className="history-join"
+            title="Alt+クリックで自動貼り付けを逆転"
+            onClick={(e) => {
+              const textCount = items.filter(
+                (i) => selected.has(i.id) && i.kind !== 'image',
+              ).length
+              const hiddenCount = [...selected].filter(
+                (id) => !visible.some((i) => i.id === id),
+              ).length
+              const autoPaste = e.altKey ? !autoPasteDefault : autoPasteDefault
+              void copyText(
+                joinForPaste(items, selected),
+                (textCount < selected.size
+                  ? `テキスト${textCount}件をまとめました（画像は除く）`
+                  : `${selected.size}件をまとめました`) +
+                  (hiddenCount > 0 ? `（検索で非表示の${hiddenCount}件を含む）` : ''),
+              ).then(() => (autoPaste ? hideAndPaste() : hideWindow()))
+              setSelected(new Set())
+              searchRef.current?.focus()
+            }}
+          >
+            {selected.size}件をまとめて{autoPasteDefault ? '貼る' : 'コピー'}
+          </button>
+          <button
+            type="button"
+            className="history-fifo"
+            onClick={startQueue}
+            title="コピーした順に1件ずつ貼ります。貼るたびに呼び出し直してEnter、Ctrl+Zで1件戻せます"
+          >
+            FIFOで1件ずつ貼る
+          </button>
+          <button
+            type="button"
+            className="join-clear"
+            onClick={() => {
+              setSelected(new Set())
+              searchRef.current?.focus()
+            }}
+          >
+            選択解除
+          </button>
         </div>
       )}
 
@@ -1106,17 +1388,16 @@ export default function ClipboardHistory() {
         <button
           type="button"
           className="status-sort"
-          onClick={cycleSortMode}
+          onClick={() => { cycleSortMode(); searchRef.current?.focus() }}
           title={`Tabまたはクリックで切替（次: ${SORT_LABELS[SORT_MODES[(SORT_MODES.indexOf(sortMode) + 1) % SORT_MODES.length]]}）`}
           aria-label={`並び替え: ${SORT_LABELS[sortMode]}。押すと切り替わります`}
         >
           {SORT_LABELS[sortMode]}
         </button>
-        <span className={`status-watch${paused ? ' paused' : ''}`}>
-          {paused ? '監視停止中' : isTauri() ? '監視中' : '貼り付けで追加'}
-        </span>
-        {filtered.length > visible.length && (
-          <span className="status-more">上位{visible.length}件を表示</span>
+        {(paused || !isTauri()) && (
+          <span className={`status-watch${paused ? ' paused' : ''}`}>
+            {paused ? '監視停止中' : '貼り付けで追加'}
+          </span>
         )}
         <span
           className="status-hints"
@@ -1127,16 +1408,26 @@ export default function ClipboardHistory() {
         <button
           type="button"
           className="status-settings"
-          onClick={() => setShowSettings((prev) => !prev)}
+          onClick={() =>
+            setShowSettings((prev) => {
+              if (prev) searchRef.current?.focus()
+              return !prev
+            })
+          }
           aria-label="除外と監視の設定"
           aria-expanded={showSettings}
-          title="除外と監視の設定"
+          aria-controls="settings-panel"
+          aria-keyshortcuts="Control+,"
+          title="除外と監視の設定 (Ctrl+,)"
         >
           ⚙
         </button>
       </footer>
+      <div className="visually-hidden" role="status" aria-live="polite">
+        {notice}
+      </div>
       {notice && (
-        <div className="history-notice" role="status">
+        <div className="history-notice">
           <span>{notice}</span>
           {undoRemoved && (
             <button type="button" className="notice-undo" onClick={undoDelete}>
@@ -1145,6 +1436,6 @@ export default function ClipboardHistory() {
           )}
         </div>
       )}
-    </section>
+    </main>
   )
 }

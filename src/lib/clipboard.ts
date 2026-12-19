@@ -1,4 +1,4 @@
-import { checkExcluded } from './exclude'
+import { checkExcluded, type PatternMode } from './exclude'
 
 /**
  * OSクリップボードとの橋渡し。
@@ -53,8 +53,10 @@ export async function setDisplayPosition(mode: string): Promise<void> {
 export interface RecordOptions {
   /** 監視の一時停止中か */
   paused?: boolean
-  /** ユーザー追加の除外パターン（正規表現、1件1パターン） */
+  /** ユーザー追加の除外パターン（1件1パターン） */
   userPatterns?: string[]
+  /** 除外パターンの解釈。平文（部分一致）か正規表現か */
+  patternMode?: PatternMode
 }
 
 /**
@@ -68,7 +70,7 @@ export function shouldRecord(
 ): boolean {
   if (options.paused) return false
   if (text.trim().length === 0 || text === lastSeen) return false
-  return !checkExcluded(text, options.userPatterns).excluded
+  return !checkExcluded(text, options.userPatterns, options.patternMode).excluded
 }
 
 export interface ClipboardImage {

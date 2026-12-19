@@ -13,6 +13,8 @@
  * ユーザーが追加した除外パターン（正規表現）もここで評価する。
  */
 
+export type PatternMode = 'plain' | 'regex'
+
 export type ExcludeReason =
   | 'private-key'
   | 'known-token'
@@ -91,14 +93,26 @@ export function invalidPatterns(patterns: string[]): string[] {
 
 /**
  * テキストを履歴から除外すべきか判定する。
- * userPatterns はユーザーが追加した正規表現（壊れたものは無視）。
+ * userPatterns はユーザーが追加した除外条件。既定は従来どおり正規表現、
+ * 'plain' では「含む文字列」として大文字小文字を区別せず部分一致で見る
+ * （正規表現を知らなくても書ける平文モード）。
  */
-export function checkExcluded(text: string, userPatterns: string[] = []): ExcludeDecision {
+export function checkExcluded(
+  text: string,
+  userPatterns: string[] = [],
+  patternMode: PatternMode = 'regex',
+): ExcludeDecision {
   const trimmed = text.trim()
   if (!trimmed) return { excluded: true }
 
   for (const pattern of userPatterns) {
     if (!pattern.trim()) continue
+    if (patternMode === 'plain') {
+      if (text.toLowerCase().includes(pattern.trim().toLowerCase())) {
+        return { excluded: true, reason: 'user-pattern' }
+      }
+      continue
+    }
     try {
       if (new RegExp(pattern).test(text)) return { excluded: true, reason: 'user-pattern' }
     } catch {
