@@ -466,12 +466,98 @@ textarea:focus-visible {
 /* FIFOキュー */
 .queue-bar {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 14px;
   background: var(--pita-accent-soft);
   border-bottom: 1px solid var(--pita-border);
   font-size: 12.5px;
+}
+.queue-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.queue-hint {
+  margin: 0;
+  color: var(--pita-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.queue-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+.queue-item.done {
+  opacity: 0.45;
+}
+.queue-item.next .queue-text {
+  font-weight: 700;
+}
+.queue-pos {
+  flex: none;
+  min-width: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--pita-muted);
+}
+.queue-item.next .queue-pos {
+  color: var(--pita-accent);
+  font-weight: 700;
+}
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-item-actions {
+  flex: none;
+  display: flex;
+  gap: 2px;
+}
+.queue-mini {
+  border: 1px solid var(--pita-border);
+  border-radius: 5px;
+  background: var(--pita-surface);
+  color: var(--pita-text);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+.queue-mini:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+/* Windows版のモード表示（Rust側が小窓にする）ではキューだけ見せる */
+@media (max-height: 240px) {
+  .search-bar,
+  .first-hint,
+  .paused-bar,
+  .settings-panel,
+  .snippet-actions,
+  .snippet-editor,
+  .history-list,
+  .empty-state,
+  .join-actions,
+  .status-bar {
+    display: none;
+  }
+  .queue-list {
+    max-height: 64px;
+  }
 }
 .queue-label {
   flex: 1;

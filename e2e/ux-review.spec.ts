@@ -180,7 +180,7 @@ test('FIFO中は検索文字があってもEnterでFIFOが進む', async ({ page
   await page.keyboard.press('Control+Space')
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Control+Space')
-  await page.locator('.history-fifo').click()
+  await page.locator('.history-fifo').first().click()
   await page.locator('.history-search').fill('乙')
   await page.keyboard.press('Enter')
   await expect

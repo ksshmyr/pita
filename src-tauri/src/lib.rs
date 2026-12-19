@@ -1,12 +1,18 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
-use tauri::{Manager, PhysicalPosition};
+use tauri::{LogicalSize, Manager, PhysicalPosition};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 /// 表示位置モード（Dittoの3択）。フロントの設定から set_display_position で届く。
 /// 0 = カーソル近く（既定）, 1 = 画面中央, 2 = 前回位置
 static DISPLAY_MODE: AtomicU8 = AtomicU8::new(0);
 static LAST_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// FIFO/LIFOモード中か。モード中だけ低レベルフックが Ctrl+V 等を
+/// 横取りする（クリボー式）。モード外では一切干渉しない。
+static FIFO_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// モード表示（小さく・フォーカスを奪わない・クリック透過）で出ているか。
+static FIFO_INDICATOR: AtomicBool = AtomicBool::new(false);
 
 fn remember_position(window: &tauri::WebviewWindow) {
   if let Ok(pos) = window.outer_position() {
@@ -75,15 +81,60 @@ fn position_for_show(window: &tauri::WebviewWindow) {
 
 fn toggle_main_window(app: &tauri::AppHandle) {
   if let Some(window) = app.get_webview_window("main") {
-    if window.is_visible().unwrap_or(false) {
-      remember_position(&window);
-      let _ = window.hide();
+    if FIFO_ACTIVE.load(Ordering::SeqCst) && FIFO_INDICATOR.load(Ordering::SeqCst) {
+      // モード表示中にもう一度呼ばれたら、キュー編集用の通常表示へ
+      show_full_window(&window);
+    } else if window.is_visible().unwrap_or(false) {
+      if FIFO_ACTIVE.load(Ordering::SeqCst) {
+        // モード中の「閉じる」はモード表示へ戻るだけ（貼り付けは続けられる）
+        show_fifo_indicator(&window);
+      } else {
+        remember_position(&window);
+        let _ = window.hide();
+      }
     } else {
-      position_for_show(&window);
-      let _ = window.show();
-      let _ = window.set_focus();
+      show_full_window(&window);
     }
   }
+}
+
+fn show_full_window(window: &tauri::WebviewWindow) {
+  FIFO_INDICATOR.store(false, Ordering::SeqCst);
+  let _ = window.set_ignore_cursor_events(false);
+  let _ = window.set_focusable(true);
+  let _ = window.set_size(LogicalSize::new(420.0, 560.0));
+  position_for_show(window);
+  let _ = window.show();
+  let _ = window.set_focus();
+}
+
+/// FIFO/LIFOモード表示: 作業領域の右下に小さく出し、フォーカスも
+/// クリックも奪わない。モード中であることと残り件数が常時見える。
+fn show_fifo_indicator(window: &tauri::WebviewWindow) {
+  FIFO_INDICATOR.store(true, Ordering::SeqCst);
+  remember_position(window);
+  let _ = window.set_size(LogicalSize::new(420.0, 190.0));
+  if let Ok(Some(monitor)) = window.current_monitor() {
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let width = (420.0 * scale) as i32;
+    let height = (190.0 * scale) as i32;
+    let x = area.position.x + area.size.width as i32 - width - 12;
+    let y = area.position.y + area.size.height as i32 - height - 12;
+    let _ = window.set_position(PhysicalPosition::new(x.max(area.position.x), y.max(area.position.y)));
+  }
+  let _ = window.set_focusable(false);
+  let _ = window.set_ignore_cursor_events(true);
+  let _ = window.show();
+}
+
+/// モード終了時に通常の大きさへ戻して隠す（次回呼び出しに備える）。
+fn restore_after_fifo(window: &tauri::WebviewWindow) {
+  FIFO_INDICATOR.store(false, Ordering::SeqCst);
+  let _ = window.set_ignore_cursor_events(false);
+  let _ = window.set_focusable(true);
+  let _ = window.set_size(LogicalSize::new(420.0, 560.0));
+  let _ = window.hide();
 }
 
 #[tauri::command]
@@ -97,10 +148,35 @@ fn set_display_position(mode: String) {
 }
 
 /// 前回位置を記録してから隠す（フロントの hideWindow から呼ばれる）。
+/// FIFO/LIFOモード中は隠さずモード表示へ戻る。
 #[tauri::command]
 fn hide_window(window: tauri::WebviewWindow) {
-  remember_position(&window);
-  let _ = window.hide();
+  if FIFO_ACTIVE.load(Ordering::SeqCst) {
+    show_fifo_indicator(&window);
+  } else {
+    remember_position(&window);
+    let _ = window.hide();
+  }
+}
+
+/// FIFO/LIFOモードの開始・終了。開始でモード表示になり、
+/// 終了で通常表示に戻って隠れる。横取りはフック側がこのフラグを見る。
+#[tauri::command]
+fn set_fifo_mode(window: tauri::WebviewWindow, active: bool) {
+  FIFO_ACTIVE.store(active, Ordering::SeqCst);
+  if active {
+    show_fifo_indicator(&window);
+  } else {
+    restore_after_fifo(&window);
+  }
+}
+
+/// 次の1件をクリップボードへ入れた後、貼り付け先へ Ctrl+V を送る。
+/// 横取りした元の Ctrl+V の代わり。合成入力はフックが素通しする。
+#[tauri::command]
+fn fifo_paste_now() {
+  #[cfg(target_os = "windows")]
+  windows_input::send_ctrl_v();
 }
 
 /// 履歴の保存時暗号化（Windows DPAPI、現在のユーザーに紐づく）。
@@ -259,9 +335,12 @@ mod windows_input {
   }
 }
 
-/// Ctrl 2回押し（クリボー式）の検出。Windows専用の低レベルキーボードフック。
-/// 他のキーが間に押されたらリセットし、誤爆を防ぐ。
+/// Ctrl 2回押し（クリボー式）の検出と、FIFO/LIFOモード中の
+/// Ctrl+V 横取り。Windows専用の低レベルキーボードフック。
+/// 他のキーが間に押されたら2回押し判定をリセットし、誤爆を防ぐ。
 /// Ctrl+Shift+V も代替として残す。
+/// 横取りはモード中だけ。pita自身がフォーカス中（キュー編集中）は
+/// 素通しし、合成入力（自分が送ったCtrl+V）も素通しする。
 #[cfg(target_os = "windows")]
 mod double_ctrl {
   use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -269,19 +348,44 @@ mod double_ctrl {
   use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
   use windows::Win32::System::LibraryLoader::GetModuleHandleW;
   use windows::Win32::System::SystemInformation::GetTickCount64;
-  use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
+  use tauri::{Emitter, Manager};
+  use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT, VK_RCONTROL, VK_RSHIFT, VK_SHIFT,
+  };
   use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
   };
+
+  const VK_V: u32 = 0x56;
+  const VK_Z: u32 = 0x5A;
 
   /// 2回押しとみなす間隔（ミリ秒）
   const DOUBLE_PRESS_MS: u64 = 400;
 
   static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
   static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+  static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+  static V_DOWN: AtomicBool = AtomicBool::new(false);
+  static Z_DOWN: AtomicBool = AtomicBool::new(false);
+  static ESC_DOWN: AtomicBool = AtomicBool::new(false);
   static LAST_CTRL_PRESS: AtomicU64 = AtomicU64::new(0);
   static PENDING: AtomicBool = AtomicBool::new(false);
+
+  fn pita_focused() -> bool {
+    APP
+      .get()
+      .and_then(|app| app.get_webview_window("main"))
+      .map(|window| window.is_focused().unwrap_or(false))
+      .unwrap_or(false)
+  }
+
+  fn emit(event: &str) {
+    if let Some(app) = APP.get() {
+      let _ = app.emit(event, ());
+    }
+  }
 
   unsafe extern "system" fn hook_proc(
     n_code: i32,
@@ -295,6 +399,55 @@ mod double_ctrl {
         || vk == VK_LCONTROL.0 as u32
         || vk == VK_RCONTROL.0 as u32;
       let msg = w_param.0 as u32;
+      let is_shift = vk == VK_SHIFT.0 as u32
+        || vk == VK_LSHIFT.0 as u32
+        || vk == VK_RSHIFT.0 as u32;
+      if is_shift {
+        SHIFT_DOWN.store(
+          msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
+          Ordering::SeqCst,
+        );
+      }
+      if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+        if vk == VK_V {
+          V_DOWN.store(false, Ordering::SeqCst);
+        } else if vk == VK_Z {
+          Z_DOWN.store(false, Ordering::SeqCst);
+        } else if vk == VK_ESCAPE.0 as u32 {
+          ESC_DOWN.store(false, Ordering::SeqCst);
+        }
+      }
+      // FIFO/LIFOモード中の横取り（クリボー式）。
+      // 合成入力（fifo_paste_now が送るCtrl+V）と、pita編集中の入力は素通し。
+      let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+      if super::FIFO_ACTIVE.load(Ordering::SeqCst)
+        && !injected
+        && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+        && !pita_focused()
+      {
+        let ctrl = CTRL_DOWN.load(Ordering::SeqCst);
+        let shift = SHIFT_DOWN.load(Ordering::SeqCst);
+        if ctrl && !shift && vk == VK_V {
+          // 押しっぱなしのリピートでは進めない（1回の押下で1件）
+          if !V_DOWN.swap(true, Ordering::SeqCst) {
+            PENDING.store(false, Ordering::SeqCst);
+            emit("fifo-paste-request");
+          }
+          return LRESULT(1);
+        }
+        if ctrl && shift && vk == VK_Z {
+          if !Z_DOWN.swap(true, Ordering::SeqCst) {
+            emit("fifo-undo-request");
+          }
+          return LRESULT(1);
+        }
+        if !ctrl && vk == VK_ESCAPE.0 as u32 {
+          if !ESC_DOWN.swap(true, Ordering::SeqCst) {
+            emit("fifo-stop-request");
+          }
+          return LRESULT(1);
+        }
+      }
       if is_ctrl && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         // キーリピート（押しっぱなし）は無視する
         if !CTRL_DOWN.swap(true, Ordering::SeqCst) {
@@ -452,6 +605,8 @@ pub fn run() {
       hide_and_paste,
       hide_window,
       set_display_position,
+      set_fifo_mode,
+      fifo_paste_now,
       encrypt_history,
       decrypt_history
     ])

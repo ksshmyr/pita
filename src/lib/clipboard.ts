@@ -141,3 +141,27 @@ export async function hideAndPaste(): Promise<void> {
   const { invoke } = await import('@tauri-apps/api/core')
   await invoke('hide_and_paste')
 }
+
+/**
+ * FIFO/LIFOモードの開始・終了をRust側へ伝える（Windows版のみ）。
+ * モード中だけ低レベルフックがCtrl+V / Ctrl+Shift+Z / Escを横取りし、
+ * "fifo-paste-request" 等のイベントでフロントへ知らせる。
+ * 開始時はウィンドウが小さなモード表示（フォーカスを奪わない）になり、
+ * 終了時は通常表示に戻って隠れる。
+ */
+export async function setFifoMode(active: boolean): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('set_fifo_mode', { active })
+}
+
+/**
+ * クリップボードへ入れた次の1件を、貼り付け先へCtrl+Vで送る。
+ * フックが横取りした元のCtrl+Vの代わりに、こちらが合成入力を送る。
+ * 合成入力はフック側で見分けて横取りしない。
+ */
+export async function fifoPasteNow(): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('fifo_paste_now')
+}

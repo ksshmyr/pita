@@ -19,9 +19,11 @@ import {
   type SortMode,
 } from '../lib/history'
 import {
+  fifoPasteNow,
   hideAndPaste,
   hideWindow,
   isTauri,
+  setFifoMode,
   readClipboardImage,
   readClipboardText,
   setDisplayPosition,
@@ -37,14 +39,22 @@ import {
   type DisplayPositionMode,
 } from '../lib/position'
 import {
+  appendToQueue,
+  emptyQueue,
   fifoAdvance,
   fifoCurrent,
   fifoDone,
   fifoPreview,
   fifoRemaining,
   fifoUndo,
-  startFifo,
+  joinQueueRemaining,
+  moveQueueItem,
+  queueFromLines,
+  removeQueueItem,
+  splitLines,
+  startQueue,
   type FifoQueue,
+  type QueueMode,
 } from '../lib/fifo'
 import {
   createBackup,
@@ -341,7 +351,19 @@ export default function ClipboardHistory() {
           if (text.trim()) {
             lastSeenImageRef.current = null
             if (shouldRecord(lastSeenRef.current, text, recordOptionsRef.current)) {
-              setItems((prev) => addToHistory(prev, text))
+              if (queueRef.current) {
+                // FIFO/LIFOモード中のコピーは履歴に残さず、キューだけに集める。
+                // 除外ルール・一時停止は shouldRecord で通常どおり効く。
+                const collected: HistoryItem = {
+                  id: `queue-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                  text,
+                  copiedAt: Date.now(),
+                  useCount: 1,
+                }
+                updateQueue(appendToQueue(queueRef.current, collected))
+              } else {
+                setItems((prev) => addToHistory(prev, text))
+              }
             }
             // 除外・一時停止で拾わなかったものも既読にして再判定を避ける
             lastSeenRef.current = text
@@ -360,7 +382,23 @@ export default function ClipboardHistory() {
         const image = await readClipboardImage()
         if (image.dataUrl !== lastSeenImageRef.current) {
           lastSeenImageRef.current = image.dataUrl
-          setItems((prev) => addImageToHistory(prev, image))
+          if (queueRef.current) {
+            // モード中の画像コピーも履歴に残さずキューだけへ
+            updateQueue(
+              appendToQueue(queueRef.current, {
+                id: `queue-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                text: '',
+                kind: 'image',
+                imageDataUrl: image.dataUrl,
+                imageWidth: image.width,
+                imageHeight: image.height,
+                copiedAt: Date.now(),
+                useCount: 1,
+              }),
+            )
+          } else {
+            setItems((prev) => addImageToHistory(prev, image))
+          }
         }
       } catch {
         // テキストでも画像でもない内容は読めないことがある。無視する。
@@ -488,8 +526,21 @@ export default function ClipboardHistory() {
       flash('除外ルールに当たるため記録しませんでした')
       return
     }
-    setItems((prev) => addToHistory(prev, text))
-    flash('履歴に追加しました')
+    if (queueRef.current) {
+      // モード中のコピーは履歴に残さずキューだけへ（除外は上で判定済み）
+      updateQueue(
+        appendToQueue(queueRef.current, {
+          id: `queue-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          text,
+          copiedAt: Date.now(),
+          useCount: 1,
+        }),
+      )
+      flash('キューに追加しました（履歴には残しません）')
+    } else {
+      setItems((prev) => addToHistory(prev, text))
+      flash('履歴に追加しました')
+    }
   }
 
   const toggleSelected = (item: HistoryItem) => {
@@ -643,31 +694,98 @@ export default function ClipboardHistory() {
     flash(`定型文${pinnedCount}件をCSVに書き出しました`)
   }
 
-  // FIFO連続貼り付け: 選択をコピーした順に1件ずつ貼る。
-  // 貼るたびに隠れるので、次は呼び出し直して Enter（または「貼る」）で続ける。
-  const startQueue = () => {
-    const next = startFifo(items, selected)
-    if (next.items.length === 0) return
+  // FIFO/LIFO連続貼り付け（クリボー式）:
+  // モード開始→コピーで集める→Ctrl+Vを押すたびに1件ずつ貼る（Windows版）。
+  // Web版は横取りできないため、Enter（または「貼る」）で1件ずつ進める。
+  const beginQueue = (next: FifoQueue, message: string) => {
     updateQueue(next)
     setSelected(new Set())
     anchorRef.current = null
-    flash(`FIFO開始: ${next.items.length}件を順に貼ります`)
+    flash(message)
+    if (isTauri()) void setFifoMode(true)
     searchRef.current?.focus()
   }
 
-  const pasteNextInQueue = async () => {
+  const endQueue = (message?: string) => {
+    updateQueue(null)
+    if (isTauri()) void setFifoMode(false)
+    if (message) flash(message)
+  }
+
+  const startSelectedQueue = (mode: QueueMode) => {
+    const next = startQueue(items, selected, mode)
+    if (next.items.length === 0) return
+    beginQueue(
+      next,
+      `${mode.toUpperCase()}開始: ${next.items.length}件を順に貼ります` +
+        (isTauri() ? '（Ctrl+Vで1件ずつ、Escで終了）' : '（Enterで1件ずつ）'),
+    )
+  }
+
+  // 改行区切りテキストを1行ずつ貼る（クリボー式）
+  const startLinesQueue = () => {
+    const source = items.find((i) => selected.has(i.id) && i.kind !== 'image')
+    if (!source) return
+    const next = queueFromLines(source)
+    if (next.items.length === 0) return
+    beginQueue(next, `1行ずつ貼ります: ${next.items.length}行`)
+  }
+
+  // 空キューで開始し、以降のコピーを集める
+  const startCollectQueue = (mode: QueueMode) => {
+    beginQueue(
+      emptyQueue(mode),
+      `${mode.toUpperCase()}開始: コピーするとキューに集まります`,
+    )
+  }
+
+  /** 次の1件をクリップボードへ入れる。反響で二重に集めないよう先に既読化する。 */
+  const writeQueueItem = async (item: HistoryItem): Promise<boolean> => {
+    try {
+      if (item.kind === 'image' && item.imageDataUrl) {
+        lastSeenImageRef.current = item.imageDataUrl
+        await writeClipboardImage(item.imageDataUrl)
+      } else {
+        lastSeenRef.current = item.text
+        await writeClipboardText(item.text)
+      }
+      return true
+    } catch {
+      flash('コピーできませんでした')
+      return false
+    }
+  }
+
+  const pasteNextInQueue = async (fromHook = false) => {
     const active = queueRef.current ?? queue
     if (!active) return
     const current = fifoCurrent(active)
     if (!current) {
-      updateQueue(null)
+      if (!fromHook) flash('キューは空です。コピーすると集まります')
       return
     }
     // 連打でも同じ1件を二度貼らないよう先に進め、コピー失敗時だけ戻す
     const advanced = fifoAdvance(active)
-    const next = fifoDone(advanced) ? null : advanced
-    updateQueue(next)
-    if (!(await copyAndHide(current, 'paste')) && queueRef.current === next) {
+    const done = fifoDone(advanced)
+    updateQueue(done ? null : advanced)
+    if (fromHook) {
+      // 横取りしたCtrl+Vの代わりに、入れた1件を合成入力で貼る
+      if (await writeQueueItem(current)) {
+        await fifoPasteNow()
+        if (done) endQueue()
+      } else if (queueRef.current === (done ? null : advanced)) {
+        updateQueue(active)
+      }
+      return
+    }
+    // Enter方式（Web版フォールバック／編集中）も同じ書き込み経路。
+    // 履歴への再追加はしない（1行ずつの行が履歴を汚さないため）。
+    if (await writeQueueItem(current)) {
+      flash('コピーしました')
+      await hideAndPaste()
+      if (done) endQueue()
+      else if (isTauri()) void setFifoMode(true)
+    } else if (queueRef.current === (done ? null : advanced)) {
       updateQueue(active)
     }
   }
@@ -678,6 +796,53 @@ export default function ClipboardHistory() {
     updateQueue(fifoUndo(active))
     flash('1件戻しました')
   }
+
+  // 残りを連結して一度に貼る（クリボーの連結）
+  const joinQueue = async () => {
+    const active = queueRef.current ?? queue
+    if (!active) return
+    const { text, count, skipped } = joinQueueRemaining(active)
+    if (count === 0) {
+      flash('連結できるテキストが残っていません')
+      return
+    }
+    lastSeenRef.current = text
+    if (!(await copyText(text, `${count}件を連結しました` + (skipped > 0 ? `（画像${skipped}件は除く）` : '')))) return
+    endQueue()
+    await hideAndPaste()
+  }
+
+  // Rustフックからのイベント（Ctrl+V横取り・Ctrl+Shift+Z・Esc）。
+  // 最新のハンドラをref経由で呼ぶ。
+  const fifoHandlersRef = useRef({ pasteNextInQueue, undoQueue, endQueue })
+  useEffect(() => {
+    fifoHandlersRef.current = { pasteNextInQueue, undoQueue, endQueue }
+  })
+  useEffect(() => {
+    if (!isTauri()) return
+    let disposed = false
+    const unlisteners: (() => void)[] = []
+    void import('@tauri-apps/api/event')
+      .then(async ({ listen }) => {
+        const pairs: [string, () => void][] = [
+          ['fifo-paste-request', () => void fifoHandlersRef.current.pasteNextInQueue(true)],
+          ['fifo-undo-request', () => fifoHandlersRef.current.undoQueue()],
+          ['fifo-stop-request', () => fifoHandlersRef.current.endQueue('FIFO/LIFOを終了しました')],
+        ]
+        for (const [event, handler] of pairs) {
+          const fn = await listen(event, handler)
+          if (disposed) fn()
+          else unlisteners.push(fn)
+        }
+      })
+      .catch(() => {
+        // イベントが使えない環境ではEnter方式に留まる
+      })
+    return () => {
+      disposed = true
+      unlisteners.forEach((fn) => fn())
+    }
+  }, [])
 
   // バックアップ: パスフレーズがあれば暗号化、なければ平文JSONで書き出す
   const exportBackup = async () => {
@@ -807,6 +972,24 @@ export default function ClipboardHistory() {
         setItems((prev) => togglePin(prev, item.id))
         flash(item.pinned ? 'ピン留めを外しました' : '定型文にピン留めしました')
       }
+    } else if (
+      event.key.toLowerCase() === 'z' &&
+      event.ctrlKey &&
+      event.shiftKey &&
+      queue &&
+      !inEditor
+    ) {
+      // クリボー式の1件戻す（モード中はフック側でも効く）
+      event.preventDefault()
+      undoQueue()
+    } else if (
+      (event.key.toLowerCase() === 'f' || event.key.toLowerCase() === 'l') &&
+      event.ctrlKey &&
+      event.shiftKey &&
+      !inEditor
+    ) {
+      event.preventDefault()
+      startCollectQueue(event.key.toLowerCase() === 'f' ? 'fifo' : 'lifo')
     } else if (event.key === 'Enter' && queue && !inEditor) {
       // FIFO中は検索文字があってもEnterはFIFOを進める（キューバー表示と一致させる）
       event.preventDefault()
@@ -884,8 +1067,7 @@ export default function ClipboardHistory() {
         setSelected(new Set())
         anchorRef.current = null
       } else if (queue) {
-        updateQueue(null)
-        flash('FIFOを終了しました')
+        endQueue('FIFO/LIFOを終了しました')
       } else {
         void hideWindow()
       }
@@ -984,30 +1166,111 @@ export default function ClipboardHistory() {
         </div>
       )}
 
-      {queue && fifoCurrent(queue) && (
-        <div className="queue-bar">
-          <span className="queue-label">
-            FIFO 次（残り{fifoRemaining(queue)}件）: {fifoPreview(fifoCurrent(queue)!)}
-          </span>
-          <button type="button" className="queue-paste" onClick={() => void pasteNextInQueue()}>
-            貼る (Enter)
-          </button>
-          <button
-            type="button"
-            className="queue-button"
-            onClick={undoQueue}
-            disabled={queue.index === 0}
-            title="キューの位置を1件戻す（貼り付け先の文字は消えません）"
-          >
-            1件戻す
-          </button>
-          <button
-            type="button"
-            className="queue-button"
-            onClick={() => updateQueue(null)}
-          >
-            終了
-          </button>
+      {queue && (
+        <div className="queue-bar" role="status" aria-label={`${queue.mode.toUpperCase()}モード`}>
+          <div className="queue-head">
+            <span className="queue-label">
+              {queue.mode.toUpperCase()} 次（残り{fifoRemaining(queue)}件）:{' '}
+              {fifoCurrent(queue)
+                ? fifoPreview(fifoCurrent(queue)!)
+                : 'コピーすると集まります'}
+            </span>
+            <button
+              type="button"
+              className="queue-paste"
+              onClick={() => void pasteNextInQueue()}
+              disabled={!fifoCurrent(queue)}
+              title={isTauri() ? '貼り付け先ではCtrl+Vで1件ずつ貼れます' : 'Enterでも貼れます'}
+            >
+              貼る ({isTauri() ? 'Ctrl+V' : 'Enter'})
+            </button>
+            <button
+              type="button"
+              className="queue-button"
+              onClick={undoQueue}
+              disabled={queue.index === 0}
+              title="キューの位置を1件戻す（Ctrl+Shift+Z。貼り付け先の文字は消えません）"
+            >
+              1件戻す
+            </button>
+            <button
+              type="button"
+              className="queue-button"
+              onClick={() => void joinQueue()}
+              disabled={fifoRemaining(queue) === 0}
+              title="残りを改行連結して一度に貼ります"
+            >
+              連結
+            </button>
+            <button
+              type="button"
+              className="queue-button"
+              onClick={() => endQueue('FIFO/LIFOを終了しました')}
+              title="モードを終了します（Esc）"
+            >
+              終了
+            </button>
+          </div>
+          <p className="queue-hint">
+            {isTauri()
+              ? '貼り付け先でCtrl+Vを押すたびに1件貼ります。コピーするとキューに追加。Ctrl+Shift+Zで1件戻す、Escで終了。'
+              : 'Enterで1件ずつ貼ります。貼り付けで追加するとキューに集まります。Ctrl+Shift+Zで1件戻す、Escで終了。'}
+          </p>
+          {queue.items.length > 0 && (
+            <ol className="queue-list" aria-label="キューの中身">
+              {queue.items.map((item, position) => (
+                <li
+                  key={`${item.id}-${position}`}
+                  className={
+                    position < queue.index
+                      ? 'queue-item done'
+                      : position === queue.index
+                        ? 'queue-item next'
+                        : 'queue-item'
+                  }
+                >
+                  <span className="queue-pos">
+                    {position < queue.index ? '済' : position - queue.index + 1}
+                  </span>
+                  <span className="queue-text">{fifoPreview(item)}</span>
+                  {position >= queue.index && (
+                    <span className="queue-item-actions">
+                      <button
+                        type="button"
+                        className="queue-mini"
+                        disabled={position === queue.index}
+                        aria-label={`「${fifoPreview(item)}」を1つ前へ`}
+                        onClick={() => updateQueue(moveQueueItem(queue, position, position - 1))}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="queue-mini"
+                        disabled={position === queue.items.length - 1}
+                        aria-label={`「${fifoPreview(item)}」を1つ後ろへ`}
+                        onClick={() => updateQueue(moveQueueItem(queue, position, position + 1))}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="queue-mini"
+                        aria-label={`「${fifoPreview(item)}」をキューから外す`}
+                        onClick={() => {
+                          const next = removeQueueItem(queue, position)
+                          if (fifoDone(next) && next.items.length > 0) endQueue()
+                          else updateQueue(next)
+                        }}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
         </div>
       )}
 
@@ -1123,6 +1386,30 @@ export default function ClipboardHistory() {
             </div>
           </div>
           <div className="settings-group">
+            <span className="settings-label">FIFO/LIFO（クリボー式）</span>
+            <p className="settings-note">
+              モードを開始してから順にコピーするとキューに集まり、
+              貼り付け先でCtrl+Vを押すたびに1件ずつ貼れます（Windows版）。
+              Ctrl+Shift+Zで1件戻す、Escで終了。Web版はEnterで進めます。
+            </p>
+            <div className="backup-actions">
+              <button
+                type="button"
+                className="queue-button"
+                onClick={() => startCollectQueue('fifo')}
+              >
+                FIFO開始（コピーで集める）
+              </button>
+              <button
+                type="button"
+                className="queue-button"
+                onClick={() => startCollectQueue('lifo')}
+              >
+                LIFO開始
+              </button>
+            </div>
+          </div>
+          <div className="settings-group">
             <span className="settings-label">キー操作一覧</span>
             <dl className="key-list">
               <div><dt>Ctrl 2回押し</dt><dd>呼び出し（代替 Ctrl+Shift+V）</dd></div>
@@ -1138,6 +1425,9 @@ export default function ClipboardHistory() {
               <div><dt>✎ / 定型文ビュー</dt><dd>定型文の追加・編集・CSV入出力</dd></div>
               <div><dt>Delete</dt><dd>行を削除（検索が空のとき）・Ctrl+Zで元に戻す</dd></div>
               <div><dt>Ctrl+Shift+X</dt><dd>監視の一時停止</dd></div>
+              <div><dt>Ctrl+Shift+F / L</dt><dd>FIFO/LIFO開始（コピーで集める）</dd></div>
+              <div><dt>Ctrl+V（モード中）</dt><dd>キューの次を1件貼る（Windows版）</dd></div>
+              <div><dt>Ctrl+Shift+Z</dt><dd>キューを1件戻す</dd></div>
               <div><dt>Esc</dt><dd>クリア → 閉じる</dd></div>
             </dl>
           </div>
@@ -1491,11 +1781,33 @@ export default function ClipboardHistory() {
           <button
             type="button"
             className="history-fifo"
-            onClick={startQueue}
-            title="コピーした順に1件ずつ貼ります。貼るたびに呼び出し直してEnter、Ctrl+Zで1件戻せます"
+            onClick={() => startSelectedQueue('fifo')}
+            title="コピーした順に1件ずつ貼ります。Windows版はCtrl+V、Web版はEnter。Ctrl+Shift+Zで1件戻せます"
           >
             FIFOで1件ずつ貼る
           </button>
+          <button
+            type="button"
+            className="history-fifo"
+            onClick={() => startSelectedQueue('lifo')}
+            title="コピーと逆順に1件ずつ貼ります"
+          >
+            LIFO
+          </button>
+          {selected.size === 1 &&
+            (() => {
+              const source = items.find((i) => selected.has(i.id))
+              return source && source.kind !== 'image' && splitLines(source.text).length > 1 ? (
+                <button
+                  type="button"
+                  className="history-fifo"
+                  onClick={startLinesQueue}
+                  title="改行区切りのテキストを1行ずつ貼ります"
+                >
+                  1行ずつ
+                </button>
+              ) : null
+            })()}
           <button
             type="button"
             className="join-clear"

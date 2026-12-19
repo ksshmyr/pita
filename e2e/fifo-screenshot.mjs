@@ -1,0 +1,21 @@
+import { chromium } from '@playwright/test'
+const browser = await chromium.launch({ executablePath: process.env.PITA_CHROMIUM })
+const context = await browser.newContext({ viewport: { width: 440, height: 720 }, permissions: ['clipboard-read','clipboard-write'] })
+const page = await context.newPage()
+await page.goto('http://127.0.0.1:4173')
+await page.evaluate(() => localStorage.clear())
+await page.reload()
+for (const text of ['東京都千代田区丸の内1-1-1','明日の会議は10時からです','お世話になっております。久門です。']) {
+  await page.evaluate((v) => navigator.clipboard.writeText(v), text)
+  await page.locator('.history-search').click()
+  await page.keyboard.press('Control+V')
+}
+const rows = page.locator('.history-item')
+await rows.nth(0).click({ modifiers: ['Control'] })
+await rows.nth(1).click({ modifiers: ['Control'] })
+await rows.nth(2).click({ modifiers: ['Control'] })
+await page.locator('.history-fifo').first().click()
+await page.keyboard.press('Enter')
+await page.screenshot({ path: process.env.HOME + '/workspace/pita-fifo.png' })
+await browser.close()
+console.log('saved')
