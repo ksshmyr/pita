@@ -1,4 +1,4 @@
-import { MAX_HISTORY, MAX_IMAGES, type HistoryItem } from './history'
+import { trimToLimit, type HistoryItem } from './history'
 
 /**
  * バックアップの書き出し／読み込み。
@@ -48,8 +48,19 @@ function isHistoryItem(value: unknown): value is HistoryItem {
 
 /** 平文バックアップとして読む。形式が違えば例外。壊れた項目は捨てる。 */
 export function parseBackup(text: string): PlainBackup {
-  const parsed = JSON.parse(text) as Partial<PlainBackup>
-  if (parsed.app !== 'pita' || parsed.kind !== 'backup' || !Array.isArray(parsed.items)) {
+  let parsed: Partial<PlainBackup> | null
+  try {
+    parsed = JSON.parse(text) as Partial<PlainBackup> | null
+  } catch {
+    throw new Error('pitaのバックアップファイルではありません')
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.app !== 'pita' ||
+    parsed.kind !== 'backup' ||
+    !Array.isArray(parsed.items)
+  ) {
     throw new Error('pitaのバックアップファイルではありません')
   }
   return {
@@ -146,21 +157,52 @@ export async function decryptBackup(
   passphrase: string,
 ): Promise<PlainBackup> {
   if (!passphrase) throw new Error('パスフレーズを入力してください')
-  const parsed = JSON.parse(text) as EncryptedBackup
-  if (parsed.app !== 'pita' || parsed.kind !== 'encrypted-backup') {
+  let parsed: EncryptedBackup | null
+  try {
+    parsed = JSON.parse(text) as EncryptedBackup | null
+  } catch {
     throw new Error('暗号化バックアップではありません')
   }
-  const key = await deriveKey(
-    passphrase,
-    base64ToBytes(parsed.kdf.salt),
-    parsed.kdf.iterations,
-  )
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.app !== 'pita' ||
+    parsed.kind !== 'encrypted-backup'
+  ) {
+    throw new Error('暗号化バックアップではありません')
+  }
+  // 壊れた・細工されたファイルで鍵導出が暴走しないよう、形式を先に検証する
+  const { kdf, cipher, data } = parsed
+  let salt: Uint8Array
+  let iv: Uint8Array
+  let ciphertext: Uint8Array
+  try {
+    if (
+      !kdf ||
+      typeof kdf.salt !== 'string' ||
+      !Number.isInteger(kdf.iterations) ||
+      kdf.iterations < 1 ||
+      kdf.iterations > 2_000_000 ||
+      !cipher ||
+      typeof cipher.iv !== 'string' ||
+      typeof data !== 'string' ||
+      !data
+    ) {
+      throw new Error('invalid')
+    }
+    salt = base64ToBytes(kdf.salt)
+    iv = base64ToBytes(cipher.iv)
+    ciphertext = base64ToBytes(data)
+  } catch {
+    throw new Error('暗号化バックアップの形式が壊れています')
+  }
+  const key = await deriveKey(passphrase, salt, kdf.iterations)
   let plaintext: ArrayBuffer
   try {
     plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: base64ToBytes(parsed.cipher.iv) as BufferSource },
+      { name: 'AES-GCM', iv: iv as BufferSource },
       key,
-      base64ToBytes(parsed.data) as BufferSource,
+      ciphertext as BufferSource,
     )
   } catch {
     throw new Error('パスフレーズが違うか、ファイルが壊れています')
@@ -169,13 +211,16 @@ export async function decryptBackup(
 }
 
 function dedupeKey(item: HistoryItem): string {
-  return item.kind === 'image' ? `image:${item.imageDataUrl ?? ''}` : `text:${item.text}`
+  if (item.kind !== 'image') return `text:${item.text}`
+  // dataUrlのない壊れた画像同士を同一視しない
+  return item.imageDataUrl ? `image:${item.imageDataUrl}` : `image-id:${item.id}`
 }
 
 /**
  * 読み込んだ履歴を今の履歴へ統合する（上書きしない）。
  * 同じ内容は1件にまとめ、使用回数は大きい方、ピン留めはどちらかにあれば残し、
- * グループ・メモは設定されている方を残す。新しい順に並べ直し上限も守る。
+ * グループ・メモは新しい方を優先する（なければ古い方）。新しい順に並べ直し上限も守る。
+ * 内容が違うのにIDが重なる項目は、IDを振り直して両方残す。
  */
 export function mergeHistories(
   current: HistoryItem[],
@@ -190,19 +235,29 @@ export function mergeHistories(
       continue
     }
     const newer = item.copiedAt >= existing.copiedAt ? item : existing
+    const older = newer === item ? existing : item
     byKey.set(key, {
       ...newer,
       useCount: Math.max(existing.useCount, item.useCount),
       pinned: existing.pinned || item.pinned || undefined,
-      group: existing.group ?? item.group,
-      note: existing.note ?? item.note,
+      group: newer.group ?? older.group,
+      note: newer.note ?? older.note,
     })
   }
   const merged = [...byKey.values()].sort((a, b) => b.copiedAt - a.copiedAt)
-  const pinned = merged.filter((item) => item.pinned)
-  const rest = merged.filter((item) => !item.pinned).slice(0, MAX_HISTORY)
-  const images = merged.filter((item) => item.kind === 'image' && !item.pinned)
-  const excessImages = new Set(images.slice(MAX_IMAGES).map((item) => item.id))
-  const kept = new Set([...pinned, ...rest].map((item) => item.id))
-  return merged.filter((item) => kept.has(item.id) && !excessImages.has(item.id))
+  const usedIds = new Set(merged.map((item) => item.id))
+  const seenIds = new Set<string>()
+  const uniquified = merged.map((item) => {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id)
+      return item
+    }
+    let suffix = 2
+    while (usedIds.has(`${item.id}-${suffix}`)) suffix += 1
+    const id = `${item.id}-${suffix}`
+    usedIds.add(id)
+    seenIds.add(id)
+    return { ...item, id }
+  })
+  return trimToLimit(uniquified)
 }

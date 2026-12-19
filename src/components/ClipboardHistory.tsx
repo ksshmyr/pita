@@ -216,6 +216,13 @@ export default function ClipboardHistory() {
     [items, query, sortMode],
   )
   const visible = useMemo(() => filtered.slice(0, DISPLAY_LIMIT), [filtered])
+
+  // カーソルは表示範囲内に丸めて使う。空リストで↑↓するとmoveSelectionが
+  // -1を返し、その後項目が増えてもカーソルが乗らずEnterが効かなくなるため。
+  const safeCursor =
+    visible.length === 0
+      ? 0
+      : Math.min(Math.max(cursor, 0), visible.length - 1)
   const pinnedCount = useMemo(() => items.filter((i) => i.pinned).length, [items])
 
   // OSクリップボード自動監視（Tauri版のみ）。Rust側が Windows の
@@ -309,7 +316,7 @@ export default function ClipboardHistory() {
     listRef.current
       ?.querySelector('.history-item.cursor')
       ?.scrollIntoView({ block: 'nearest' })
-  }, [cursor, visible])
+  }, [safeCursor, visible])
 
   const copyText = async (text: string, message: string) => {
     lastSeenRef.current = text
@@ -350,6 +357,10 @@ export default function ClipboardHistory() {
     const text = event.clipboardData.getData('text')
     if (!text) return
     event.preventDefault()
+    if (!text.trim()) {
+      flash('空白だけなので記録しませんでした')
+      return
+    }
     if (paused) {
       flash('監視は一時停止中です')
       return
@@ -381,6 +392,7 @@ export default function ClipboardHistory() {
       return copy
     })
     setCursor((prev) => Math.max(0, Math.min(prev, visible.length - 2)))
+    anchorRef.current = null // 行がずれるので範囲選択のアンカーは捨てる
     setUndoRemoved(removed)
     flash('1件削除しました', true)
     searchRef.current?.focus()
@@ -409,7 +421,8 @@ export default function ClipboardHistory() {
       })
       return
     }
-    if (event.ctrlKey || event.metaKey) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      // アンカーがないShift+クリックも通常クリック（コピー）にせず選択にする
       anchorRef.current = index
       toggleSelected(item)
       return
@@ -554,10 +567,30 @@ export default function ClipboardHistory() {
     const next = SORT_MODES[(SORT_MODES.indexOf(sortMode) + 1) % SORT_MODES.length]
     setSortMode(next)
     setCursor(0)
+    anchorRef.current = null // 並びが変わるので範囲選択のアンカーは捨てる
   }
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
     const inEditor = editingId !== null
+    // 設定・定型文エディタの入力欄では通常の文字編集を通す。
+    // ここを通さないと、除外パターン欄のDeleteで行が消えたり、
+    // Enter/Alt+数字でコピーが走ったりする（検索欄だけが履歴操作の対象）。
+    const target = event.target as HTMLElement
+    const inTextField =
+      target.closest('textarea, select') !== null ||
+      (target instanceof HTMLInputElement &&
+        target !== searchRef.current &&
+        ['text', 'password', 'search', ''].includes(target.type))
+    const pauseToggle =
+      event.key.toLowerCase() === 'x' && event.ctrlKey && event.shiftKey
+    if (inTextField && !pauseToggle) {
+      if (event.key === 'Escape') {
+        if (inEditor) setEditingId(null)
+        else if (showSettings) setShowSettings(false)
+        searchRef.current?.focus()
+      }
+      return
+    }
     if (event.key === 'Tab' && !inEditor) {
       event.preventDefault()
       cycleSortMode()
@@ -568,14 +601,14 @@ export default function ClipboardHistory() {
         return !prev
       })
     } else if (event.key.toLowerCase() === 'p' && (event.ctrlKey || event.metaKey) && !inEditor) {
-      const item = visible[cursor]
+      const item = visible[safeCursor]
       if (item) {
         event.preventDefault()
         setItems((prev) => togglePin(prev, item.id))
         flash(item.pinned ? 'ピン留めを外しました' : '定型文にピン留めしました')
       }
     } else if (event.altKey && event.key === 'Enter' && !inEditor) {
-      const item = visible[cursor]
+      const item = visible[safeCursor]
       if (item) {
         event.preventDefault()
         copyAndHide(item, 'invert')
@@ -589,7 +622,7 @@ export default function ClipboardHistory() {
       }
     } else if (event.key === 'Delete' && !inEditor && !query) {
       // 検索文字の削除と衝突しないよう、クエリが空のときだけ行を消す
-      const item = visible[cursor]
+      const item = visible[safeCursor]
       if (item) {
         event.preventDefault()
         deleteItem(item)
@@ -604,8 +637,8 @@ export default function ClipboardHistory() {
       undoDelete()
     } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !inEditor) {
       event.preventDefault()
-      setCursor((prev) =>
-        moveSelection(prev, event.key === 'ArrowDown' ? 1 : -1, visible.length),
+      setCursor(
+        moveSelection(safeCursor, event.key === 'ArrowDown' ? 1 : -1, visible.length),
       )
     } else if (
       event.key.toLowerCase() === 'z' &&
@@ -620,7 +653,7 @@ export default function ClipboardHistory() {
       event.preventDefault()
       pasteNextInQueue()
     } else if (event.key === 'Enter' && !inEditor) {
-      const item = visible[cursor]
+      const item = visible[safeCursor]
       if (item) {
         event.preventDefault()
         copyAndHide(item)
@@ -661,7 +694,7 @@ export default function ClipboardHistory() {
           type="text"
           placeholder="検索（タイプで絞り込み）"
           value={query}
-          onChange={(e) => { setQuery(e.target.value); setCursor(0) }}
+          onChange={(e) => { setQuery(e.target.value); setCursor(0); anchorRef.current = null }}
           aria-label="履歴を検索"
         />
         {query && (
@@ -926,7 +959,7 @@ export default function ClipboardHistory() {
                 className={[
                   'history-item',
                   selected.has(item.id) ? 'selected' : '',
-                  index === cursor ? 'cursor' : '',
+                  index === safeCursor ? 'cursor' : '',
                   item.pinned ? 'pinned' : '',
                 ]
                   .filter(Boolean)
@@ -936,7 +969,7 @@ export default function ClipboardHistory() {
                 title={item.kind === 'image' ? '画像' : item.text}
                 role="button"
                 tabIndex={-1}
-                aria-current={index === cursor || undefined}
+                aria-current={index === safeCursor || undefined}
               >
                 <span className="quick-key" title={`Alt+${quickKeyForIndex(index)} で即選択`} aria-hidden="true">
                   {quickKeyForIndex(index)}
@@ -952,7 +985,7 @@ export default function ClipboardHistory() {
                   ) : (
                     <span className="item-text">{item.text.split('\n')[0]}</span>
                   )}
-                  {index === cursor && lines > 1 && (
+                  {index === safeCursor && lines > 1 && (
                     <span className="item-preview">
                       {item.text.split('\n').slice(1, 3).join('\n')}
                     </span>

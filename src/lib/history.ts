@@ -33,13 +33,20 @@ function nextId(now: number): string {
  * 上限で押し出す。ピン留め（定型文）は削除免除で、
  * 上限はピン留めでない履歴に対してだけ効く。
  */
-function trimToLimit(items: HistoryItem[]): HistoryItem[] {
-  const pinned = items.filter((item) => item.pinned)
-  const rest = items.filter((item) => !item.pinned).slice(0, MAX_HISTORY)
-  const images = items.filter((item) => item.kind === 'image' && !item.pinned)
-  const excessImages = new Set(images.slice(MAX_IMAGES).map((item) => item.id))
-  const kept = new Set([...pinned, ...rest].map((item) => item.id))
-  return items.filter((item) => kept.has(item.id) && !excessImages.has(item.id))
+export function trimToLimit(items: HistoryItem[]): HistoryItem[] {
+  // id ではなく位置で判定する（壊れた取込データで id が重複しても上限を守る）
+  let restCount = 0
+  let imageCount = 0
+  return items.filter((item) => {
+    if (item.pinned) return true
+    restCount += 1
+    if (restCount > MAX_HISTORY) return false
+    if (item.kind === 'image') {
+      imageCount += 1
+      if (imageCount > MAX_IMAGES) return false
+    }
+    return true
+  })
 }
 
 /** 画像を履歴に追加する。同じ画像は重複させず先頭へ移動する。 */
@@ -93,17 +100,19 @@ export function addToHistory(
  * 本文に加えて定型文のメモとグループ名も検索対象にする。
  */
 export function searchHistory(items: HistoryItem[], query: string): HistoryItem[] {
-  const keywords = query.toLowerCase().split(/\s+/).filter(Boolean)
+  // NFKCで全角英数字・半角カナ等の表記ゆれを吸収する
+  const normalize = (value: string) => value.normalize('NFKC').toLowerCase()
+  const keywords = normalize(query).split(/\s+/).filter(Boolean)
   if (keywords.length === 0) return items
   return items.filter((item) => {
-    const haystack = [
-      item.text,
-      item.kind === 'image' ? '画像 image' : '',
-      item.note ?? '',
-      item.group ?? '',
-    ]
-      .join('\n')
-      .toLowerCase()
+    const haystack = normalize(
+      [
+        item.text,
+        item.kind === 'image' ? '画像 image' : '',
+        item.note ?? '',
+        item.group ?? '',
+      ].join('\n'),
+    )
     return keywords.every((keyword) => haystack.includes(keyword))
   })
 }
@@ -172,8 +181,8 @@ export function setSnippetMeta(
 
 /** キーボード選択の移動。端では止まる（循環しない）。空リストは -1。 */
 export function moveSelection(current: number, delta: number, length: number): number {
-  if (length === 0) return -1
-  if (current < 0) return delta > 0 ? 0 : length - 1
+  if (length <= 0) return -1
+  if (current < 0) return delta > 0 ? 0 : delta < 0 ? length - 1 : -1
   return Math.min(length - 1, Math.max(0, current + delta))
 }
 
@@ -198,6 +207,7 @@ export function quickKeyForIndex(index: number): string {
 
 /** 押されたキーに対応する行番号。なければ -1。 */
 export function indexForQuickKey(key: string): number {
+  if (key.length !== 1) return -1
   return QUICK_KEYS.indexOf(key.toLowerCase())
 }
 
@@ -235,6 +245,6 @@ export function restoreToHistory(
 ): HistoryItem[] {
   if (items.some((item) => item.id === removed.item.id)) return items
   const next = [...items]
-  next.splice(Math.min(removed.index, next.length), 0, removed.item)
+  next.splice(Math.min(Math.max(removed.index, 0), next.length), 0, removed.item)
   return trimToLimit(next)
 }

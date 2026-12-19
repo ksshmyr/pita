@@ -55,5 +55,7 @@ export function fifoUndo(queue: FifoQueue): FifoQueue {
 export function fifoPreview(item: HistoryItem): string {
   if (item.kind === 'image') return `画像 ${item.imageWidth ?? '?'}×${item.imageHeight ?? '?'}`
   const firstLine = item.text.split('\n')[0]
-  return firstLine.length > 40 ? `${firstLine.slice(0, 40)}…` : firstLine
+  // コードポイント単位で切る（絵文字のサロゲートペアを割らない）
+  const chars = [...firstLine]
+  return chars.length > 40 ? `${chars.slice(0, 40).join('')}…` : firstLine
 }

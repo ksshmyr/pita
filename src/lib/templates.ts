@@ -152,10 +152,13 @@ export function parseTemplatesCsv(text: string): { rows: SnippetDraft[]; skipped
   const rows: SnippetDraft[] = []
   let skipped = 0
   const parsed = parseCsvRows(text.replace(/^\uFEFF/, ''))
-  parsed.forEach((cells, index) => {
+  let seenContent = false
+  parsed.forEach((cells) => {
     if (cells.every((cell) => cell.trim() === '')) return
+    const isFirstRow = !seenContent
+    seenContent = true
     if (
-      index === 0 &&
+      isFirstRow &&
       cells.length >= 2 &&
       cells.every((cell) => HEADER_CELLS.has(cell.trim().toLowerCase()))
     ) {
@@ -195,6 +198,7 @@ export function importTemplates(
   let added = 0
   let updated = 0
   rows.forEach((row, index) => {
+    if (!row.text.trim()) return
     const exists = next.some((item) => item.text === row.text && item.kind !== 'image')
     next = createSnippet(next, row, now + (rows.length - index))
     if (exists) updated++

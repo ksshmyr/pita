@@ -35,10 +35,17 @@ const KNOWN_TOKEN_PATTERNS: RegExp[] = [
   /\bAIza[0-9A-Za-z_-]{35}\b/, // Google APIキー
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/, // JWT
   /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/, // Stripe
+  /\bwhsec_[A-Za-z0-9]{16,}\b/, // Stripe webhook
+  /\bnpm_[A-Za-z0-9]{30,}\b/, // npm
+  /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/, // SendGrid
+  /\bglpat-[A-Za-z0-9_-]{20,}\b/, // GitLab
+  /\bhf_[A-Za-z0-9]{30,}\b/, // Hugging Face
+  /\bGOCSPX-[A-Za-z0-9_-]{20,}\b/, // Google OAuth クライアントシークレット
 ]
 
 const CREDENTIAL_ASSIGNMENT =
-  /(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[:=]\s*\S+/i
+  /(?:password|passwd|pwd|secret[_-]?key|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)["']?\s*[:=]\s*\S+/i
 
 /**
  * 単独のトークンがパスワードらしく見えるか。
@@ -52,6 +59,9 @@ function looksLikePassword(token: string): boolean {
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(token)) return false // メールアドレス
   if (/^[A-Za-z]:\\/.test(token) || token.startsWith('/')) return false // パス
   if (/[぀-ヿ一-鿿]/.test(token)) return false // 日本語を含む
+  if (/^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(token)) return false // MACアドレス
+  if (/^[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,}$/.test(token)) return false // IPv6
+  if (/^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$/i.test(token)) return false // バージョン表記
   const classes = [
     /[a-z]/.test(token),
     /[A-Z]/.test(token),
@@ -96,7 +106,7 @@ export function checkExcluded(text: string, userPatterns: string[] = []): Exclud
     }
   }
 
-  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) {
+  if (/-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/.test(text)) {
     return { excluded: true, reason: 'private-key' }
   }
   if (KNOWN_TOKEN_PATTERNS.some((pattern) => pattern.test(text))) {
@@ -106,7 +116,7 @@ export function checkExcluded(text: string, userPatterns: string[] = []): Exclud
     return { excluded: true, reason: 'credential-assignment' }
   }
   // ワンタイムコードらしい6桁数字単独
-  if (/^\d{6}$/.test(trimmed)) {
+  if (/^[0-9０-９]{6}$/.test(trimmed)) {
     return { excluded: true, reason: 'one-time-code' }
   }
   if (looksLikePassword(trimmed)) {

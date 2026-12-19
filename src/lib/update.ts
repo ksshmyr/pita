@@ -65,7 +65,7 @@ export function updateFromRelease(
   return {
     version,
     notes: release.body?.trim() || undefined,
-    url: release.html_url ?? RELEASES_PAGE_URL,
+    url: release.html_url || RELEASES_PAGE_URL,
   }
 }
 
