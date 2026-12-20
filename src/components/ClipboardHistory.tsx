@@ -1604,7 +1604,7 @@ export default function ClipboardHistory() {
           }
           aria-label="履歴を検索"
         />
-        {query && (
+        {query ? (
           <button
             type="button"
             className="search-clear"
@@ -1613,6 +1613,9 @@ export default function ClipboardHistory() {
           >
             ×
           </button>
+        ) : (
+          // クリアボタンの場所を予約し、出入りで隣を動かさない
+          <span className="search-clear-slot" aria-hidden="true" />
         )}
         <span className="search-count">
           {filtered.length > visible.length

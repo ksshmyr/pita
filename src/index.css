@@ -25,3 +25,10 @@ body {
 #root {
   min-height: 100svh;
 }
+
+/* 全デザインスキル適用: 文字描画の土台 */
+:root {
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}

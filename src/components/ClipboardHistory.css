@@ -1279,3 +1279,248 @@ input:focus-visible {
   color: var(--pita-text);
   margin-left: auto;
 }
+
+/* --- 全デザインスキル適用: 細部の磨き込み（2026-12-20） ---
+   frontend-design / web-design-guidelines / impeccable /
+   de-ai-design / make-interfaces-feel-better を併用。
+   墨色と生成り・無骨・高密度・任天堂方式は維持し、状態遷移と
+   「隣を動かさない」ことだけを詰める。 */
+
+/* ブラウザ面も道具の色に揃える（選択・キャレット・スクロールバー） */
+.clipboard-history {
+  caret-color: var(--pita-text);
+  scrollbar-color: var(--pita-input-border) transparent;
+}
+.clipboard-history ::selection {
+  background: var(--pita-text);
+  color: var(--pita-on-accent);
+}
+.clipboard-history input,
+.clipboard-history textarea {
+  caret-color: var(--pita-text);
+}
+
+/* フォーカスは全操作要素で同じ刻印に（select/range含む） */
+.clipboard-history select:focus-visible,
+.clipboard-history input[type='range']:focus-visible,
+.clipboard-history input[type='checkbox']:focus-visible,
+.clipboard-history input[type='radio']:focus-visible {
+  outline: 2px solid var(--pita-accent);
+  outline-offset: 1px;
+}
+
+/* 数字は桁で揺らさない */
+.item-meta,
+.queue-pos,
+.selected-check,
+.hotkey-kbd,
+.hotkey-interval-value,
+.status-bar,
+.search-count {
+  font-variant-numeric: tabular-nums;
+}
+/* 件数は右端固定。桁が変わっても隣（クリア/入力欄）を押さない */
+.search-count {
+  min-width: 7ch;
+  text-align: right;
+}
+/* クリアボタンの場所を予約し、出入りで入力欄幅を跳ねさせない */
+.search-clear-slot {
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
+/* 並び替えラベルが変わってもフッタの隣を動かさない */
+.status-sort {
+  min-width: 7em;
+  text-align: center;
+}
+.selected-check {
+  min-width: 22px;
+}
+
+/* 文字の折り返し: 見出し級はbalance、説明はpretty、長い値は割る */
+.empty-state p {
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.settings-note,
+.queue-hint,
+.snippet-macro-help,
+.history-notice {
+  text-wrap: pretty;
+}
+.item-preview {
+  overflow-wrap: anywhere;
+}
+
+/* 画像は地に溶けないよう内側に細い輪郭（影は使わない） */
+.item-image img {
+  outline: 1px solid rgba(0, 0, 0, 0.1);
+  outline-offset: -1px;
+}
+@media (prefers-color-scheme: dark) {
+  .item-image img {
+    outline-color: rgba(255, 255, 255, 0.1);
+  }
+}
+
+/* アイコンの光学位置: 星はわずかに上、編集は重心を下げる */
+.pin-button svg {
+  transform: translateY(-0.5px);
+}
+.search-icon svg {
+  display: block;
+}
+
+/* ヒットエリア: 高密度を崩さず28px級へ戻す */
+.pin-button,
+.edit-button,
+.delete-button,
+.select-button {
+  min-width: 26px;
+  min-height: 28px;
+}
+.first-hint-close {
+  min-width: 28px;
+  min-height: 28px;
+}
+.queue-mini {
+  min-width: 26px;
+  min-height: 24px;
+}
+
+/* 隠れた操作はクリックも受けない（見えない当たり判定を作らない） */
+.item-actions {
+  pointer-events: none;
+}
+.history-item:hover .item-actions,
+.history-item.cursor .item-actions,
+.history-item:focus-within .item-actions,
+.history-item.selected .item-actions {
+  pointer-events: auto;
+}
+.history-item.pinned:not(:hover):not(.cursor):not(:focus-within) .item-actions {
+  pointer-events: none;
+}
+.queue-item-actions {
+  pointer-events: none;
+}
+.queue-item:hover .queue-item-actions,
+.queue-item:focus-within .queue-item-actions {
+  pointer-events: auto;
+}
+
+/* transitionは対象を明示する。頻繁な操作は即時、たまの押下だけ沈める */
+.clipboard-history button {
+  transition:
+    background-color 120ms ease-out,
+    color 120ms ease-out,
+    border-color 120ms ease-out,
+    opacity 120ms ease-out,
+    filter 120ms ease-out;
+}
+.history-item {
+  transition:
+    background-color 80ms ease-out,
+    box-shadow 80ms ease-out;
+}
+.item-actions,
+.queue-item-actions {
+  transition: opacity 100ms ease-out;
+}
+.search-bar {
+  transition: box-shadow 120ms ease-out;
+}
+/* 主操作だけ押下スケール0.96（150ms、離せば戻る） */
+.snippet-add,
+.snippet-save,
+.queue-paste,
+.history-join,
+.history-fifo,
+.paused-resume {
+  transition:
+    background-color 120ms ease-out,
+    color 120ms ease-out,
+    border-color 120ms ease-out,
+    filter 120ms ease-out,
+    transform 150ms ease-out;
+}
+.snippet-add:not(:disabled):active,
+.snippet-save:not(:disabled):active,
+.queue-paste:not(:disabled):active,
+.history-join:not(:disabled):active,
+.history-fifo:not(:disabled):active,
+.paused-resume:not(:disabled):active {
+  transform: scale(0.96);
+}
+/* 頻繁に押す小ボタンはスケールさせず、面の変化だけで返す */
+.pin-button:active,
+.edit-button:active,
+.delete-button:active,
+.select-button:active,
+.queue-mini:active,
+.search-clear:active,
+.first-hint-close:active,
+.status-sort:active,
+.status-settings:active,
+.queue-button:active,
+.join-clear:active,
+.snippet-cancel:active,
+.snippet-delete:active,
+.app-exclude-remove:active,
+.notice-undo:active {
+  transform: none;
+}
+
+/* disabledは押せない見た目に統一し、hover/押下を出さない */
+.clipboard-history button:disabled {
+  opacity: 0.45;
+  cursor: default;
+  filter: none;
+  transform: none;
+}
+
+/* hoverはhoverできる入力だけ。タップ後に貼り付かせない */
+@media (hover: none) {
+  .snippet-add:hover,
+  .snippet-save:hover,
+  .queue-paste:hover,
+  .history-join:hover {
+    filter: none;
+  }
+  .queue-button:hover,
+  .history-fifo:hover,
+  .join-clear:hover,
+  .snippet-cancel:hover,
+  .status-sort:hover,
+  .pin-button:hover,
+  .edit-button:hover,
+  .delete-button:hover,
+  .select-button:hover,
+  .search-clear:hover,
+  .status-settings:hover,
+  .first-hint-close:hover {
+    background: none;
+  }
+  .history-fifo:hover {
+    background: var(--pita-surface);
+  }
+  .status-sort:hover {
+    background: transparent;
+  }
+}
+
+/* reduced-motion: 動きは止め、状態の手がかり（面・下線）は残す */
+@media (prefers-reduced-motion: reduce) {
+  .clipboard-history button,
+  .history-item,
+  .item-actions,
+  .queue-item-actions,
+  .search-bar {
+    transition: none;
+  }
+  .clipboard-history button:active {
+    transform: none;
+  }
+}

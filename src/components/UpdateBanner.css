@@ -62,3 +62,41 @@
   cursor: pointer;
   opacity: 0.7;
 }
+
+/* 全デザインスキル適用: 状態遷移と隣を動かさない細部 */
+.update-banner {
+  text-wrap: pretty;
+  font-variant-numeric: tabular-nums;
+}
+.update-banner-action,
+.update-banner-close {
+  transition:
+    background-color 120ms ease-out,
+    color 120ms ease-out,
+    opacity 120ms ease-out,
+    transform 150ms ease-out;
+}
+.update-banner-action:not(:disabled):active {
+  transform: scale(0.96);
+}
+.update-banner-close:active {
+  transform: none;
+}
+.update-banner button:disabled {
+  cursor: default;
+  transform: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .update-banner-close:hover {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-banner-action,
+  .update-banner-close {
+    transition: none;
+  }
+  .update-banner-action:active {
+    transform: none;
+  }
+}

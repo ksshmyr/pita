@@ -48,10 +48,12 @@ test('キュー途中編集: 削除と並び替えと連結', async ({ page }) =
   await rows.nth(2).click({ modifiers: ['Control'] })
   await page.locator('.history-fifo').first().click()
   await expect(page.locator('.queue-item')).toHaveCount(3)
-  // 「二」をキューから外す
+  // 「二」をキューから外す（途中編集は行に触れた時だけ出す）
+  await page.locator('.queue-item').nth(1).hover()
   await page.getByRole('button', { name: '「二」をキューから外す' }).click()
   await expect(page.locator('.queue-item')).toHaveCount(2)
   // 「三」を前へ
+  await page.locator('.queue-item').nth(1).hover()
   await page.getByRole('button', { name: '「三」を1つ前へ' }).click()
   await expect(page.locator('.queue-bar')).toContainText('FIFO 残り2件 · 次三')
   // 残りを連結

@@ -4,5 +4,7 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     exclude: ['**/node_modules/**', 'e2e/**'],
+    // polish-css.test.ts がCSS原文（?raw）を読むため
+    css: true,
   },
 })
