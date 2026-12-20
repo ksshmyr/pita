@@ -1,0 +1,35 @@
+# pita winget マニフェスト（defaultLocale: en-US ファイル）— 雛形。まだ提出しないこと。
+# Publisher / PackageName は「アプリと機能」の表示と一致させる（要実機確認）。
+# Moniker: pita が既存パッケージと衝突しないか提出前に winget search で確認する。
+# 日本語ロケール（ja-JP）を足す場合は ksshmyr.pita.locale.ja-JP.yaml を
+# ManifestType: locale で追加する（任意）。
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+PackageIdentifier: ksshmyr.pita
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: ksshmyr
+PublisherUrl: https://github.com/ksshmyr
+PublisherSupportUrl: https://github.com/ksshmyr/pita/issues
+PackageName: pita
+PackageUrl: https://github.com/ksshmyr/pita
+License: MIT
+LicenseUrl: https://github.com/ksshmyr/pita/blob/main/LICENSE
+Copyright: Copyright (c) 2026 ksshmyr
+ShortDescription: Windows clipboard history that does not stop your flow - double-tap Ctrl to open, type to search, Enter to paste.
+Description: |-
+  pita is a Windows clipboard history tool modeled on Clibor's speed.
+  Double-tap Ctrl to open the history, type to search, and press Enter to paste.
+  It supports FIFO/LIFO sequential paste with Ctrl+V, templates with CSV
+  import/export and macros, image history, exclusion of secret-looking strings
+  by default, and DPAPI-encrypted storage. Open source under the MIT license.
+Moniker: pita
+Tags:
+  - clipboard
+  - clipboard-history
+  - clipboard-manager
+  - productivity
+  - fifo
+  - templates
+ReleaseNotesUrl: https://github.com/ksshmyr/pita/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

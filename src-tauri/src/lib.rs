@@ -52,6 +52,10 @@ static SUMMON_HOTKEY: Mutex<SummonHotkeyState> = Mutex::new(SummonHotkeyState {
 /// （set_paused 自体はイベントを出さないので往復ループにはならない）。
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
+/// 自動起動で登録される引数。setup の初期非表示と、単一起動の
+/// 2回目起動時の扱い（下記 handle_second_launch）の両方で使う。
+const AUTOSTART_ARG: &str = "--autostart";
+
 const TRAY_ID: &str = "main-tray";
 const TRAY_SHOW_ID: &str = "tray-show";
 const TRAY_TOGGLE_PAUSE_ID: &str = "tray-toggle-pause";
@@ -179,6 +183,29 @@ fn show_full_window(window: &tauri::WebviewWindow) {
   position_for_show(window);
   let _ = window.show();
   let _ = window.set_focus();
+}
+
+/// 2回目の起動で既存ウィンドウを表示すべきか。
+/// 手動起動（ショートカット等のダブルクリック）は「開きたい」意思表示
+/// なので表示する。--autostart 付きの2回目は、自動起動が重なった
+/// だけなので、常駐中の画面を勝手に出さない。
+fn second_launch_should_show(args: &[String]) -> bool {
+  !args.iter().any(|arg| arg == AUTOSTART_ARG)
+}
+
+/// 単一起動プラグインのコールバック本体。2回目のプロセスはプラグインが
+/// 終了させ、引数だけが既存プロセスのここへ届く。
+/// FIFO/LIFOモード表示中なら、トレイの「表示する」と同じく通常表示へ
+/// 戻す（キュー編集ができる状態になる。モード自体は続く）。
+fn handle_second_launch(app: &tauri::AppHandle, args: Vec<String>) {
+  if !second_launch_should_show(&args) {
+    return;
+  }
+  if let Some(window) = app.get_webview_window("main") {
+    // 最小化されていたら戻してから表示する（show だけでは戻らない）
+    let _ = window.unminimize();
+    show_full_window(&window);
+  }
 }
 
 /// FIFO/LIFOモード表示: 作業領域の右下に小さく出し、フォーカスも
@@ -639,6 +666,119 @@ fn decrypt_history(data: Vec<u8>) -> Result<String, String> {
   }
 }
 
+/// 履歴ファイル（保存先移行の第1段階: DPAPI暗号文のバイナリファイル）。
+/// localStorage の5MiB上限では仕様（10,000件＋画像20件）に収まらない
+/// （docs/storage-measurement.md）ため、現行と同一の平文JSONを
+/// 現行と同一のDPAPIで暗号化したバイナリを app_data_dir 配下へ置く。
+/// Windowsでは %APPDATA%\com.ksshmyr.pita\history.dpapi。
+/// 旧経路（encrypt_history / decrypt_history ＋ localStorage）は
+/// 移行とフォールバックのため残す。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const HISTORY_FILE_NAME: &str = "history.dpapi";
+
+/// 履歴ファイルの読み書きを直列化する。単一起動でも、フロントの保存が
+/// 重なったときに一時ファイルを取り合ったり、書きかけを読んだりしない。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+static HISTORY_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn history_file_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+  let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+  Ok(dir.join(HISTORY_FILE_NAME))
+}
+
+/// 一時ファイルへ書いて rename で原子的に置換する。書き込み途中で
+/// 落ちても、旧ファイルが壊れた中身に置き換わることはない。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+  use std::io::Write;
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+  }
+  // history.dpapi -> history.dpapi.tmp（同じフォルダ内なので rename が原子的に効く）
+  let tmp = path.with_extension("dpapi.tmp");
+  let write_tmp = || -> Result<(), String> {
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    // rename の前にディスクへ寄せる（電源断で空ファイルにならないため）
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(())
+  };
+  if let Err(error) = write_tmp() {
+    let _ = std::fs::remove_file(&tmp);
+    return Err(error);
+  }
+  std::fs::rename(&tmp, path).map_err(|error| {
+    let _ = std::fs::remove_file(&tmp);
+    error.to_string()
+  })
+}
+
+/// ファイルが無い場合だけ None。それ以外の失敗（権限・破損等）は
+/// Err にして、フロントが「未保存」と誤認して上書きしないようにする。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn read_file_if_exists(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+  match std::fs::read(path) {
+    Ok(bytes) => Ok(Some(bytes)),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(error) => Err(error.to_string()),
+  }
+}
+
+/// 履歴をDPAPI暗号化して history.dpapi へ保存する（主経路）。
+/// 数十MB級になり得るため、暗号化と書き込みはブロッキングスレッドで行う。
+#[tauri::command]
+async fn save_history(app: tauri::AppHandle, plaintext: String) -> Result<(), String> {
+  #[cfg(target_os = "windows")]
+  {
+    let path = history_file_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+      let _guard = HISTORY_FILE_LOCK
+        .lock()
+        .map_err(|_| "履歴ファイルの状態を読めません".to_string())?;
+      let encrypted = dpapi::protect(plaintext.as_bytes())?;
+      atomic_write(&path, &encrypted)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = (app, plaintext);
+    Err("DPAPI is only available on Windows".to_string())
+  }
+}
+
+/// history.dpapi を読んで復号する。ファイルが無ければ None
+/// （フロントが旧localStorageからの移行を試みる）。
+/// 復号失敗は Err（フロントが旧経路へフォールバックする）。
+#[tauri::command]
+async fn load_history(app: tauri::AppHandle) -> Result<Option<String>, String> {
+  #[cfg(target_os = "windows")]
+  {
+    let path = history_file_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+      let _guard = HISTORY_FILE_LOCK
+        .lock()
+        .map_err(|_| "履歴ファイルの状態を読めません".to_string())?;
+      match read_file_if_exists(&path)? {
+        None => Ok(None),
+        Some(encrypted) => {
+          let bytes = dpapi::unprotect(&encrypted)?;
+          String::from_utf8(bytes).map(Some).map_err(|e| e.to_string())
+        }
+      }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = app;
+    Err("DPAPI is only available on Windows".to_string())
+  }
+}
+
 /// ウィンドウを隠して、貼り付け先へ Ctrl+V を送る（自動貼り付け、既定ON）。
 /// フロント側がコピーを終えてから呼ぶ。Alt併用の選択では呼ばれない。
 #[tauri::command]
@@ -1071,6 +1211,12 @@ mod clipboard_listener {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
+    // 単一起動。プラグインは登録順に初期化されるため、必ず最初に置く
+    // （2回目のプロセスが、トレイやホットキー等を初期化する前に
+    // ここで終了し、引数だけ既存プロセスへ渡る）。
+    .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+      handle_second_launch(app, args);
+    }))
     // アップデート検知・自動更新（docs/updater.md）。
     // 公開鍵未設定の間はフロント側が GitHub Releases API の検知に
     // フォールバックする。
@@ -1080,7 +1226,7 @@ pub fn run() {
     // ウィンドウを出さずトレイ常駐のまま始まる（下記 setup 参照）。
     .plugin(tauri_plugin_autostart::init(
       tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-      Some(vec!["--autostart"]),
+      Some(vec![AUTOSTART_ARG]),
     ))
     .plugin(tauri_plugin_global_shortcut::Builder::new().build())
     .plugin(tauri_plugin_clipboard_manager::init())
@@ -1093,6 +1239,8 @@ pub fn run() {
       clipboard_is_secret,
       encrypt_history,
       decrypt_history,
+      save_history,
+      load_history,
       set_double_ctrl,
       set_summon_hotkey,
       set_summon_hotkey_capture,
@@ -1187,7 +1335,7 @@ pub fn run() {
 
       // 自動起動で始まったときはウィンドウを出さず常駐だけする。
       // 手動起動では従来どおりウィンドウが出る。
-      if std::env::args().any(|arg| arg == "--autostart") {
+      if std::env::args().any(|arg| arg == AUTOSTART_ARG) {
         if let Some(window) = app.get_webview_window("main") {
           let _ = window.hide();
         }
@@ -1206,4 +1354,79 @@ pub fn run() {
     })
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{atomic_write, read_file_if_exists, second_launch_should_show};
+
+  fn temp_history_path(test_name: &str) -> std::path::PathBuf {
+    std::env::temp_dir()
+      .join(format!("pita-history-test-{}-{test_name}", std::process::id()))
+      .join("nested")
+      .join("history.dpapi")
+  }
+
+  #[test]
+  fn atomic_write_creates_parent_and_replaces_existing() {
+    let path = temp_history_path("atomic-write");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+
+    // 親フォルダが無くても作って書ける
+    atomic_write(&path, b"first").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    // 一時ファイルは残らない
+    assert!(!path.with_extension("dpapi.tmp").exists());
+
+    // 既存ファイルを原子的に置き換える（短い内容でも旧バイトが残らない）
+    atomic_write(&path, b"second-longer").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"second-longer");
+    atomic_write(&path, b"x").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    assert!(!path.with_extension("dpapi.tmp").exists());
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+  }
+
+  #[test]
+  fn read_file_if_exists_distinguishes_missing_from_present() {
+    let path = temp_history_path("read-if-exists");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+
+    assert_eq!(read_file_if_exists(&path).unwrap(), None);
+    atomic_write(&path, b"cipher").unwrap();
+    assert_eq!(
+      read_file_if_exists(&path).unwrap(),
+      Some(b"cipher".to_vec())
+    );
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+  }
+
+  fn args(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+  }
+
+  #[test]
+  fn manual_second_launch_shows_window() {
+    // argv[0] は実行ファイルのパス
+    assert!(second_launch_should_show(&args(&["C:\\pita\\pita.exe"])));
+    assert!(second_launch_should_show(&args(&[])));
+  }
+
+  #[test]
+  fn autostart_second_launch_stays_hidden() {
+    assert!(!second_launch_should_show(&args(&[
+      "C:\\pita\\pita.exe",
+      "--autostart"
+    ])));
+  }
+
+  #[test]
+  fn unrelated_args_still_show_window() {
+    assert!(second_launch_should_show(&args(&[
+      "C:\\pita\\pita.exe",
+      "--autostart=false"
+    ])));
+  }
 }

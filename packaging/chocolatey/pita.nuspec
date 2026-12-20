@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  pita Chocolatey パッケージ雛形。まだ push しないこと。
+  前提: Windows実機確認と GitHub Release 作成が済んでいること（docs/distribution.md）。
+  Release 後に差し替えるもの:
+    - <version> と <releaseNotes> のタグを実バージョンに合わせる
+    - tools/chocolateyinstall.ps1 の URL と checksum64（__REPLACE_...__）
+  要確認: id "pita" が Community Repository で未使用か
+    （https://community.chocolatey.org/packages/pita）。使用済みなら別 id にする。
+  バイナリは同梱せず公式 Release からダウンロードする形式のため、
+  VERIFICATION.txt / LICENSE.txt の同梱は不要（同梱する場合のみ必須）。
+-->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>pita</id>
+    <version>0.1.0</version>
+    <packageSourceUrl>https://github.com/ksshmyr/pita/tree/main/packaging/chocolatey</packageSourceUrl>
+    <owners>ksshmyr</owners>
+    <title>pita</title>
+    <authors>ksshmyr</authors>
+    <projectUrl>https://github.com/ksshmyr/pita</projectUrl>
+    <copyright>Copyright (c) 2026 ksshmyr</copyright>
+    <licenseUrl>https://github.com/ksshmyr/pita/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <projectSourceUrl>https://github.com/ksshmyr/pita</projectSourceUrl>
+    <bugTrackerUrl>https://github.com/ksshmyr/pita/issues</bugTrackerUrl>
+    <tags>clipboard clipboard-history clipboard-manager productivity fifo templates</tags>
+    <summary>Windows clipboard history that does not stop your flow - double-tap Ctrl to open, type to search, Enter to paste.</summary>
+    <description>pita is a Windows clipboard history tool modeled on Clibor's speed. Double-tap Ctrl to open the history, type to search, and press Enter to paste. It supports FIFO/LIFO sequential paste with Ctrl+V, templates with CSV import/export and macros, image history, exclusion of secret-looking strings by default, and DPAPI-encrypted storage. Open source under the MIT license.
+
+The installer is not code-signed yet, so Windows SmartScreen may show a warning on first run. The package downloads the official installer from the project's GitHub Releases and verifies its SHA256 checksum.</description>
+    <releaseNotes>https://github.com/ksshmyr/pita/releases/tag/v0.1.0</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

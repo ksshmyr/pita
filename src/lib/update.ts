@@ -10,6 +10,8 @@
  *   プラグイン経由を優先するようになる（失敗時は第1段階へフォールバック）。
  */
 
+import type { Update } from '@tauri-apps/plugin-updater'
+
 export const RELEASES_API_URL =
   'https://api.github.com/repos/ksshmyr/pita/releases/latest'
 export const RELEASES_PAGE_URL = 'https://github.com/ksshmyr/pita/releases'
@@ -25,7 +27,7 @@ export interface UpdateInfo {
   /** ダウンロード先（Releases ページ） */
   url: string
   /** 第2段階: updater プラグインの Update オブジェクト（自動更新可能） */
-  pluginUpdate?: unknown
+  pluginUpdate?: Update
 }
 
 /** "v1.2.3" / "1.2.3" を [1,2,3] に。比較できない形式は null。 */
@@ -124,9 +126,7 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
  * 署名検証→インストール→再起動。第1段階では Releases ページを開く。
  */
 export async function applyUpdate(info: UpdateInfo): Promise<void> {
-  const pluginUpdate = info.pluginUpdate as
-    | { downloadAndInstall: () => Promise<void> }
-    | undefined
+  const pluginUpdate = info.pluginUpdate
   if (pluginUpdate) {
     await pluginUpdate.downloadAndInstall()
     const { relaunch } = await import('@tauri-apps/plugin-process')

@@ -30,6 +30,9 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 # Windows起動時の自動起動（設定UIのトグルから enable/disable）
 tauri-plugin-autostart = "2"
+# 単一起動（自動起動後に手動起動しても二重常駐しない）。
+# Rust側だけのプラグインで、JS API・capabilities 権限は不要
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

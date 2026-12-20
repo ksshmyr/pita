@@ -266,6 +266,11 @@ export default function ClipboardHistory() {
   const csvInputRef = useRef<HTMLInputElement>(null)
   const editTextRef = useRef<HTMLTextAreaElement>(null)
   const saveErrorShownRef = useRef(false)
+  // 容量ガードで保存対象から外れたことの通知（セッションに1回）
+  const droppedShownRef = useRef(false)
+  // 保存済み履歴を読めなかったか。空のまま保存して読めなかった
+  // データを上書きしないための印（コピーすれば復旧として上書きされる）
+  const loadFailedRef = useRef(false)
   const listRef = useRef<HTMLUListElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const lastSeenRef = useRef<string | null>(null)
@@ -302,7 +307,7 @@ export default function ClipboardHistory() {
     }, keepUndo ? 6000 : 1800)
   }
 
-  // 保存済み履歴の読み込み（Windows版はDPAPI暗号化形式を復号する）。
+  // 保存済み履歴の読み込み（Windows版はhistory.dpapi、旧形式は移行される）。
   // 読み込み前に監視で拾った分は統合して失わない。
   useEffect(() => {
     let cancelled = false
@@ -314,6 +319,7 @@ export default function ClipboardHistory() {
       })
       .catch(() => {
         if (cancelled) return
+        loadFailedRef.current = true
         setLoaded(true)
         flash('保存済み履歴を読めませんでした')
       })
@@ -325,13 +331,24 @@ export default function ClipboardHistory() {
   // 保存（少し待ってまとめる。暗号化に失敗したら平文へ落とさず知らせる）
   useEffect(() => {
     if (!loaded) return
+    // 読めなかった保存データを、空の履歴で上書きしない。
+    // 何かコピーして履歴ができたら、復旧として保存を再開する。
+    if (loadFailedRef.current && items.length === 0) return
     const timer = window.setTimeout(() => {
-      saveStoredHistory(items).catch(() => {
-        if (!saveErrorShownRef.current) {
-          saveErrorShownRef.current = true
-          flash('履歴を暗号化して保存できませんでした')
-        }
-      })
+      saveStoredHistory(items)
+        .then((result) => {
+          // 容量ガードで外れた分は画面上に残るため、再起動で消える前に知らせる
+          if (result.dropped.length > 0 && !droppedShownRef.current) {
+            droppedShownRef.current = true
+            flash(`容量のため${result.dropped.length}件は保存されません`)
+          }
+        })
+        .catch(() => {
+          if (!saveErrorShownRef.current) {
+            saveErrorShownRef.current = true
+            flash('履歴を暗号化して保存できませんでした')
+          }
+        })
     }, 250)
     return () => window.clearTimeout(timer)
   }, [items, loaded])

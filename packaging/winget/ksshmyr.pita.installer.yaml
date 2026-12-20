@@ -1,0 +1,29 @@
+# pita winget マニフェスト（installer ファイル）— 雛形。まだ提出しないこと。
+# Release 後に差し替えるもの（__REPLACE_...__ を grep して全て置換）:
+#   - InstallerUrl: Release アセットの実URL（ファイル名は実アセット名に合わせる。
+#     下記は README の pita_..._x64-setup.exe 表記からの推定名。要確認）
+#   - InstallerSha256: 実アセットの SHA256（winget hash --file <installer> で算出）
+#   - ReleaseDate: Release 公開日（任意項目。入れるなら実日付に差し替え）
+# 要実機確認:
+#   - Scope: Tauri NSIS の既定 installMode は currentUser のため user とした。
+#     実機でインストール先（%LOCALAPPDATA% 配下か）と ARP 登録を確認すること。
+#   - AppsAndFeaturesEntries の DisplayName / Publisher / DisplayVersion が
+#     「アプリと機能」の表示と一致するか（upgrade / export の突合に使われる）。
+# InstallerType: nullsoft を指定すると winget がサイレント引数 /S を自動で付ける。
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: ksshmyr.pita
+PackageVersion: 0.1.0
+InstallerType: nullsoft
+Scope: user
+UpgradeBehavior: install
+ReleaseDate: __REPLACE_RELEASE_DATE_YYYY-MM-DD__
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/ksshmyr/pita/releases/download/v0.1.0/pita_0.1.0_x64-setup.exe
+    InstallerSha256: __REPLACE_SHA256_OF_NSIS_INSTALLER__
+    AppsAndFeaturesEntries:
+      - DisplayName: pita
+        Publisher: ksshmyr
+        DisplayVersion: 0.1.0
+ManifestType: installer
+ManifestVersion: 1.28.0

@@ -1,0 +1,28 @@
+{
+    "##": "pita Scoop マニフェスト雛形。まだ提出しないこと。前提: Windows実機確認と GitHub Release 作成（docs/distribution.md）。Release 後に hash の __REPLACE_...__ を pita-portable.zip の SHA256 に差し替える。portable zip 名にバージョンが入らないため autoupdate の URL はタグ部分だけ $version で置換できる。hash は autoupdate 時に Scoop がダウンロードして自動算出する（抽出設定は不要）。要実機確認: データ保存先（%APPDATA% 等か、実行ファイル隣か）。実行ファイル隣なら persist の追加を検討する。",
+    "version": "0.1.0",
+    "description": "Windows clipboard history that does not stop your flow - double-tap Ctrl to open, type to search, Enter to paste.",
+    "homepage": "https://github.com/ksshmyr/pita",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "hash": "__REPLACE_SHA256_OF_PORTABLE_ZIP__",
+            "url": "https://github.com/ksshmyr/pita/releases/download/v0.1.0/pita-portable.zip"
+        }
+    },
+    "bin": "pita.exe",
+    "shortcuts": [
+        [
+            "pita.exe",
+            "pita"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/ksshmyr/pita/releases/download/v$version/pita-portable.zip"
+            }
+        }
+    }
+}
