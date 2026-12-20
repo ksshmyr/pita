@@ -96,6 +96,7 @@ const ID_SET_BACKUP_IMPORT: i32 = 1119;
 const ID_SET_UPDATE_CHECK: i32 = 1120;
 const ID_SET_CSV_IMPORT: i32 = 1121;
 const ID_SET_CSV_EXPORT: i32 = 1122;
+const ID_SET_AUTO_UPDATE: i32 = 1123;
 const ID_ED_GROUP_LABEL: i32 = 1201;
 const ID_ED_GROUP: i32 = 1202;
 const ID_ED_NOTE_LABEL: i32 = 1203;
@@ -113,6 +114,9 @@ const MENU_ROW_EDIT: usize = 3004;
 /// 更新確認スレッドからの結果通知（LPARAM = Box<Option<UpdateInfo>>）
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 40;
 const WM_APP_SYNC_STAMP: u32 = WM_APP + 41;
+/// 自動更新のダウンロード・検証完了通知
+/// (LPARAM = Box<(Result<PendingUpdate, String>, bool)>。bool は即適用するか)
+const WM_APP_UPDATE_STAGED: u32 = WM_APP + 42;
 /// GUI-CLI同期: 履歴ファイル変化を定期確認するタイマー
 const TIMER_SYNC: usize = 3;
 // 設定画面（文字のみ）
@@ -204,6 +208,8 @@ struct App {
     set_interval_label: HWND,
     set_patterns: HWND,
     set_app_rules: HWND,
+    set_auto_update: HWND,
+    set_update_check: HWND,
 
     font: HFONT,
     font_small: HFONT,
@@ -233,6 +239,10 @@ struct App {
     hint_use_count: u32,
     active_hint: Option<core_hint::HintContext>,
     update_info: Option<update::UpdateInfo>,
+    /// 検証済みで適用待ちの更新。設定の「更新を適用」で置き換えて再起動する。
+    pending_update: Option<update::PendingUpdate>,
+    /// 自動更新のダウンロード・検証が進行中か (二重起動防止)。
+    update_downloading: bool,
     sync_stamp: Option<(u64, u64)>,
     /// 前回同期時点の保存形式項目列とスタンプ（GUI-CLI三方マージの base）。
     sync_base: Vec<storage::HistoryItem>,
@@ -312,6 +322,8 @@ impl App {
             set_interval_label: HWND::default(),
             set_patterns: HWND::default(),
             set_app_rules: HWND::default(),
+            set_auto_update: HWND::default(),
+            set_update_check: HWND::default(),
             font: HFONT::default(),
             font_small: HFONT::default(),
             brush_bg: HBRUSH::default(),
@@ -339,6 +351,8 @@ impl App {
             hint_use_count: 0,
             active_hint: None,
             update_info: None,
+            pending_update: None,
+            update_downloading: false,
             sync_stamp: None,
             sync_base: Vec::new(),
             sync_base_stamp: None,
@@ -845,13 +859,14 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
             y += $h + gap;
         }};
     }
-    // チェックボックス列は set_controls の先頭5つ
+    // チェックボックス列 (自動更新は set_controls の末尾)
     for hwnd in [
         app.set_paused,
         app.set_autopaste,
         app.set_autostart,
         app.set_double_ctrl,
         app.set_plain,
+        app.set_auto_update,
     ] {
         place!(hwnd, row_h, w);
     }
@@ -902,10 +917,10 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     let note = app.set_controls[11];
     let close = app.set_controls[12];
     place!(patterns_label, scale(20, dpi), w);
-    let patterns_h = scale(36, dpi);
+    let patterns_h = scale(30, dpi);
     place!(app.set_patterns, patterns_h, w);
     place!(app_label, scale(20, dpi), w);
-    let rules_h = scale(32, dpi);
+    let rules_h = scale(28, dpi);
     place!(app.set_app_rules, rules_h, w);
     // 残りは注記と閉じるボタン
     let close_h = scale(28, dpi);
@@ -2340,6 +2355,18 @@ unsafe fn sync_settings_controls(parent: HWND) {
     set_checked(app.set_autostart, settings::autostart_enabled());
     set_checked(app.set_double_ctrl, app.settings.double_ctrl_enabled);
     set_checked(app.set_plain, app.settings.pattern_plain);
+    set_checked(app.set_auto_update, app.settings.auto_update);
+    // 更新ボタンは状態で文言が変わる: 適用待ち > 取得中 > 確認
+    set_text(
+        app.set_update_check,
+        if app.pending_update.is_some() {
+            "更新を適用"
+        } else if app.update_downloading {
+            "取得中…"
+        } else {
+            "更新確認"
+        },
+    );
     set_text(
         app.set_position,
         &format!("表示位置: {}", app.settings.display_position.label()),
@@ -2884,12 +2911,27 @@ unsafe fn on_update_result(parent: HWND, lparam: LPARAM) {
     match info {
         Some(info) => {
             let text = info.banner_text();
-            (*app_ptr(parent)).update_info = Some(info);
-            flash(parent, &format!("{text}（設定の「更新を確認する」で詳細）"));
-            if manual {
-                if let Some(info) = &(*app_ptr(parent)).update_info {
-                    let _ = update::open_releases_page(info);
-                }
+            let auto_update = (*app_ptr(parent)).settings.auto_update;
+            let already_pending = (*app_ptr(parent))
+                .pending_update
+                .as_ref()
+                .is_some_and(|p| p.version == info.version);
+            (*app_ptr(parent)).update_info = Some(info.clone());
+            if already_pending {
+                flash(
+                    parent,
+                    &format!("{text}。設定の「更新を適用」で再起動します"),
+                );
+            } else if auto_update || manual {
+                // 自動更新オン、または手動確認 (適用の意思表示) なら
+                // 裏で取得・検証する。手動のときだけ取得後にそのまま適用する。
+                flash(parent, &format!("{text}。取得しています…"));
+                start_update_stage(parent, info, manual);
+            } else {
+                flash(
+                    parent,
+                    &format!("{text}（設定の「更新確認」で取得できます）"),
+                );
             }
         }
         None => {
@@ -2897,6 +2939,130 @@ unsafe fn on_update_result(parent: HWND, lparam: LPARAM) {
                 flash(parent, "最新版です");
             }
         }
+    }
+}
+
+/// 新版の配布物を別スレッドでダウンロード・検証し、適用待ちにする。
+/// `apply_when_ready` は手動操作のときだけ true (そのクリックが確認になる)。
+unsafe fn start_update_stage(parent: HWND, info: update::UpdateInfo, apply_when_ready: bool) {
+    if (*app_ptr(parent)).update_downloading {
+        return;
+    }
+    (*app_ptr(parent)).update_downloading = true;
+    sync_settings_controls(parent);
+    let hwnd_raw = parent.0 as isize;
+    std::thread::spawn(move || {
+        let result = storage::app_data_dir().and_then(|dir| {
+            update::stage_update(&info, update::current_install_kind(), &dir)
+        });
+        let boxed = Box::into_raw(Box::new((result, apply_when_ready)));
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut c_void)),
+                WM_APP_UPDATE_STAGED,
+                WPARAM(0),
+                LPARAM(boxed as isize),
+            );
+        }
+    });
+}
+
+unsafe fn on_update_staged(parent: HWND, lparam: LPARAM) {
+    let (result, apply_when_ready) =
+        *Box::from_raw(
+            lparam.0 as *mut (std::result::Result<update::PendingUpdate, String>, bool),
+        );
+    (*app_ptr(parent)).update_downloading = false;
+    match result {
+        Ok(pending) => {
+            let version = pending.version.clone();
+            (*app_ptr(parent)).pending_update = Some(pending);
+            sync_settings_controls(parent);
+            if apply_when_ready {
+                apply_pending_update(parent);
+            } else {
+                flash(
+                    parent,
+                    &format!(
+                        "v{version} の更新準備ができました。設定の「更新を適用」で再起動します"
+                    ),
+                );
+            }
+        }
+        Err(reason) => {
+            sync_settings_controls(parent);
+            flash(
+                parent,
+                &format!("更新を取得できませんでした: {reason}"),
+            );
+            // 手動操作だった場合は手動ダウンロードへ誘導する
+            if apply_when_ready {
+                if let Some(info) = (*app_ptr(parent)).update_info.clone() {
+                    let _ = update::open_releases_page(&info);
+                }
+            }
+        }
+    }
+}
+
+/// 適用待ちの更新を適用して再起動する (ユーザーの確認クリック後だけ呼ぶ)。
+/// FIFO/LIFO 作業中はキューを失うため適用しない。
+unsafe fn apply_pending_update(parent: HWND) {
+    let Some(pending) = (*app_ptr(parent)).pending_update.clone() else {
+        return;
+    };
+    if (*app_ptr(parent)).queue.is_some() {
+        flash(
+            parent,
+            "FIFO/LIFO の途中です。終了してから「更新を適用」を押してください",
+        );
+        return;
+    }
+    save_settings(parent);
+    save_history_now(parent, true);
+    let result = match pending.kind {
+        update::InstallKind::Portable => {
+            let current = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(e) => {
+                    flash(parent, &format!("更新を適用できません: {e}"));
+                    return;
+                }
+            };
+            match update::apply_portable(&current, &pending.staged_path) {
+                Ok(_old) => {
+                    // 新版を起動する。単一起動ミューテックスは旧プロセスの
+                    // 終了待ちのため --after-update でリトライさせる。
+                    match std::process::Command::new(&current)
+                        .arg("--after-update")
+                        .spawn()
+                    {
+                        Ok(_) => Ok(()),
+                        Err(e) => {
+                            let _ = update::rollback_portable(&current);
+                            Err(format!("新版を起動できず旧版に戻しました: {e}"))
+                        }
+                    }
+                }
+                Err(reason) => Err(reason),
+            }
+        }
+        update::InstallKind::Installer => {
+            // サイレント更新。インストーラーが完了後に新版を常駐起動する
+            // (/UPDATE)。こちらは先に終了してファイルのロックを解く。
+            std::process::Command::new(&pending.staged_path)
+                .args(["/S", "/UPDATE"])
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("インストーラーを起動できません: {e}"))
+        }
+    };
+    match result {
+        Ok(()) => {
+            (*app_ptr(parent)).quitting = true;
+            let _ = DestroyWindow(parent);
+        }
+        Err(reason) => flash(parent, &reason),
     }
 }
 
@@ -3989,6 +4155,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
     app.set_autostart = check(parent, w!("Windows起動時に自動で起動する"), ID_SET_AUTOSTART);
     app.set_double_ctrl = check(parent, w!("Ctrl 2回押しで呼び出す"), ID_SET_DOUBLE_CTRL);
     app.set_plain = check(parent, w!("そのままの文字で除外する（オフで正規表現）"), ID_SET_PLAIN);
+    app.set_auto_update = check(parent, w!("自動更新（取得まで自動、適用は確認してから）"), ID_SET_AUTO_UPDATE);
     app.set_position = create_control(parent, inst, w!("BUTTON"), w!("表示位置"), WS_TABSTOP.0, ID_SET_POSITION);
     app.set_hotkey = create_control(parent, inst, w!("BUTTON"), w!("呼び出しキー"), WS_TABSTOP.0, ID_SET_HOTKEY);
     let set_reset = create_control(parent, inst, w!("BUTTON"), w!("既定に戻す"), WS_TABSTOP.0, ID_SET_HOTKEY_RESET);
@@ -4054,6 +4221,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
     let set_backup_export = create_control(parent, inst, w!("BUTTON"), w!("書き出す"), WS_TABSTOP.0, ID_SET_BACKUP_EXPORT);
     let set_backup_import = create_control(parent, inst, w!("BUTTON"), w!("読み込む"), WS_TABSTOP.0, ID_SET_BACKUP_IMPORT);
     let set_update_check = create_control(parent, inst, w!("BUTTON"), w!("更新確認"), WS_TABSTOP.0, ID_SET_UPDATE_CHECK);
+    app.set_update_check = set_update_check;
     let set_csv_import = create_control(parent, inst, w!("BUTTON"), w!("CSV取り込み"), WS_TABSTOP.0, ID_SET_CSV_IMPORT);
     let set_csv_export = create_control(parent, inst, w!("BUTTON"), w!("CSV書き出し"), WS_TABSTOP.0, ID_SET_CSV_EXPORT);
     app.set_controls = vec![
@@ -4079,6 +4247,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         set_update_check,
         set_csv_import,
         set_csv_export,
+        app.set_auto_update,
     ];
 
     if app.edit.0.is_null() || app.list.0.is_null() {
@@ -4221,6 +4390,19 @@ unsafe fn on_command(parent: HWND, id: i32, code: u32) {
             app.settings.pattern_plain = is_checked(app.set_plain);
             save_settings(parent);
         }
+        (ID_SET_AUTO_UPDATE, BN_CLICKED) => {
+            let app = &mut *app_ptr(parent);
+            app.settings.auto_update = is_checked(app.set_auto_update);
+            save_settings(parent);
+            flash(
+                parent,
+                if app.settings.auto_update {
+                    "自動更新をオンにしました"
+                } else {
+                    "自動更新をオフにしました"
+                },
+            );
+        }
         (ID_SET_POSITION, BN_CLICKED) => {
             let app = &mut *app_ptr(parent);
             app.settings.display_position = app.settings.display_position.cycle();
@@ -4275,9 +4457,15 @@ unsafe fn on_command(parent: HWND, id: i32, code: u32) {
         (ID_SET_CSV_IMPORT, BN_CLICKED) => start_csv_import(parent),
         (ID_SET_CSV_EXPORT, BN_CLICKED) => start_csv_export(parent),
         (ID_SET_UPDATE_CHECK, BN_CLICKED) => {
-            if let Some(info) = &(*app_ptr(parent)).update_info {
-                let info = info.clone();
-                let _ = update::open_releases_page(&info);
+            // 適用待ちがあればこのクリックが適用の確認になる。
+            // 検知済みで未取得なら取得してそのまま適用、未検知なら確認から。
+            // 取得に失敗した場合は Releases ページへの手動誘導に倒す。
+            if (*app_ptr(parent)).pending_update.is_some() {
+                apply_pending_update(parent);
+            } else if (*app_ptr(parent)).update_downloading {
+                flash(parent, "更新を取得しています…");
+            } else if let Some(info) = (*app_ptr(parent)).update_info.clone() {
+                start_update_stage(parent, info, true);
             } else {
                 start_update_check(parent, true);
             }
@@ -4421,6 +4609,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.sync_stamp = sync::history_stamp();
             app.settings_stamp = settings_file_stamp();
             let _ = SetTimer(Some(hwnd), TIMER_SYNC, 1000, None);
+            // 自動更新の後片付けと適用待ちの復元。新版の初回起動なら
+            // 旧 exe を消し、適用待ちが残っていれば設定から適用できるようにする。
+            if let Ok(dir) = storage::app_data_dir() {
+                if let Ok(exe) = std::env::current_exe() {
+                    update::cleanup_after_update(&dir, &exe);
+                }
+                if let Some(pending) =
+                    update::PendingUpdate::load(&update::pending_path(&dir))
+                {
+                    if update::is_newer_version(update::APP_VERSION, &pending.version) {
+                        app.update_info = Some(update::UpdateInfo {
+                            version: pending.version.clone(),
+                            notes: None,
+                            url: pending.url.clone(),
+                            assets: Vec::new(),
+                        });
+                        app.pending_update = Some(pending);
+                    }
+                }
+            }
             // 更新確認は1日1回まで（別スレッド）
             if let Ok(dir) = storage::app_data_dir() {
                 let state = update::UpdateState::load(&dir.join("update-state.json"));
@@ -4542,6 +4750,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             on_update_result(hwnd, lparam);
             LRESULT(0)
         }
+        WM_APP_UPDATE_STAGED => {
+            on_update_staged(hwnd, lparam);
+            LRESULT(0)
+        }
         hook::WM_APP_TRAY => {
             on_tray(hwnd, lparam);
             LRESULT(0)
@@ -4648,6 +4860,9 @@ fn main() -> Result<()> {
     }
     let args: Vec<String> = std::env::args().collect();
     let autostart = args.iter().any(|a| a == AUTOSTART_ARG);
+    // 自動更新で置き換えた直後の再起動。旧プロセスの終了を待ってから
+    // 単一起動ミューテックスを取る (下のリトライ)。画面は出さず常駐する。
+    let after_update = args.iter().any(|a| a == "--after-update");
     // 自動起動は既定で有効。インストーラーが無いnative版は初回起動で登録する。
     // 設定でオフにした選択（マーカーあり）は守られる。開発ビルドでは登録しない。
     if !cfg!(debug_assertions) {
@@ -4656,7 +4871,18 @@ fn main() -> Result<()> {
     unsafe {
         // 単一起動: 2回目は既存ウィンドウを表示して終わる。
         // --autostart 付きの2回目は常駐中の画面を勝手に出さない。
-        let mutex = CreateMutexW(None, false, w!("Local\\pita-native-win32-single-instance"))?;
+        // --after-update は旧プロセスの終了を最大約10秒待つ。
+        let mut mutex = CreateMutexW(None, false, w!("Local\\pita-native-win32-single-instance"))?;
+        if after_update {
+            for _ in 0..50 {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    break;
+                }
+                let _ = CloseHandle(mutex);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                mutex = CreateMutexW(None, false, w!("Local\\pita-native-win32-single-instance"))?;
+            }
+        }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !autostart {
                 if let Ok(existing) = FindWindowW(CLASS_NAME, None) {
@@ -4714,8 +4940,8 @@ fn main() -> Result<()> {
             Some(instance),
             Some(app as *const c_void),
         )?;
-        if autostart {
-            // 自動起動時はウィンドウを出さず常駐だけする
+        if autostart || after_update {
+            // 自動起動・更新直後はウィンドウを出さず常駐だけする
             hook::set_full_visible(false);
         } else {
             show_full(hwnd);

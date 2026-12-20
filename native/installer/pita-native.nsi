@@ -10,6 +10,8 @@
 ;   設定でオフにした人（マーカーあり・Runなし）には再登録しない。
 ;   オンにしている人（マーカーあり・Runあり）はインストール先だけ更新し、
 ;   StartupApproved は触らない（タスクマネージャーで無効化した状態を守る）。
+; - 自動更新からは `/S /UPDATE` でサイレント実行される。完了後に新版を
+;   常駐起動する（--after-update）。自動起動の選択は上記のとおり守る。
 ; - アンインストールでは Run・StartupApproved・マーカーを消す。ただし
 ;   Run が別の場所（Tauri版など）を指している場合はそちらの登録を守り、
 ;   マーカーも残す。
@@ -54,6 +56,7 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 
 !define MUI_ICON "..\..\src-tauri\icons\icon.ico"
 !define MUI_UNICON "..\..\src-tauri\icons\icon.ico"
@@ -76,6 +79,7 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 
 Var PitaAutostartConfigured
 Var PitaAutostartRegistered
+Var PitaUpdateMode
 
 ; 起動中チェック。ファイルがロックされて上書きに失敗するのを避ける。
 ; 対話実行では終了を促して再試行、サイレント実行では終了させる。
@@ -83,6 +87,8 @@ Function EnsureNotRunning
   ${If} ${Silent}
     nsExec::ExecToLog 'taskkill /IM ${EXE_NAME} /F'
     Pop $0
+    ; 終了直後はファイルロックが残ることがあるため少し待つ
+    Sleep 500
     Return
   ${EndIf}
   loop:
@@ -123,6 +129,15 @@ Function un.EnsureNotRunning
 FunctionEnd
 
 Function .onInit
+  ; 自動更新からのサイレント実行 (/S /UPDATE) かどうか。
+  ; 更新モードでは完了後に新版を常駐起動する (下の Section 末尾)。
+  StrCpy $PitaUpdateMode 0
+  ${GetParameters} $0
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $PitaUpdateMode 1
+  ${EndIf}
+  ClearErrors
   ; 既存の自動起動状態はファイル配置前に読んでおく（Tauri版 hooks と同じ）。
   StrCpy $PitaAutostartConfigured 0
   StrCpy $PitaAutostartRegistered ""
@@ -173,6 +188,12 @@ Section "pita native" SecMain
   ${EndIf}
   ClearErrors
   SetRegView 32
+
+  ; 自動更新モード: 新版を常駐起動して戻る (画面は出さない)。
+  ; --after-update は旧プロセス終了待ちの単一起動リトライ用。
+  ${If} $PitaUpdateMode == 1
+    Exec '"$INSTDIR\${EXE_NAME}" --after-update'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

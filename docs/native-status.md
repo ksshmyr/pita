@@ -16,7 +16,10 @@ GUI-CLI同期、設定統合）を実装した。
   `autostart status|enable|disable` でも切り替え可）・単一起動・呼び出しキー変更
 - 保存: DPAPI暗号化（Tauri版と同形式・同場所、履歴引き継ぎ可）、容量ガード、旧localStorage移行の読み取り口
 - バックアップ: 平文／AES-256-GCM+PBKDF2、現行形式と互換（WebCryptoとの相互運用を双方向実証）
-- 更新検知: WinHTTP直でGitHub Releases確認、日次制御・既読管理。自動更新第2段階は未実装
+- 更新検知＋自動更新: WinHTTP直でGitHub Releases確認、日次制御・既読管理。
+  自動更新は取得・検証（SHA-256必須、minisign署名は公開鍵設定後に必須）まで
+  自動、適用は設定画面の「更新を適用」1クリック確認後。詳細は
+  docs/native-updater.md
 - CLI: 履歴・定型文・FIFO/LIFO・pause/resume/status、--json出力、secret除外はCLIでも守る。詳細は docs/cli.md。main接続済み（AttachConsole方式）
 
 ## 未実装8項目の実装（2026-12-20）
@@ -61,9 +64,28 @@ GUI-CLI同期、設定統合）を実装した。
 - `cargo check --target x86_64-pc-windows-msvc --all-targets`: 警告なし通過
 - バイナリサイズ: 未実測（Linux VMにlink.exeなし）。推定150〜350KB。CIでの実測が残る
 
+## 自動更新（2026-12-21）
+
+- 検知（日次）→ 裏でダウンロード・検証 → 適用待ち → 設定画面の
+  「更新を適用」1クリックで置き換え・再起動。常駐アプリが勝手に
+  再起動しないよう適用だけ確認制。FIFO/LIFO途中は適用を断る。
+  設定で自動更新オフ可（既定オン）。手動「更新確認」は取得後にそのまま適用。
+- インストーラー版（`%LOCALAPPDATA%\Programs\pita-native` 配下）は
+  `pita-native-setup.exe` を `/S /UPDATE` でサイレント実行し、完了後に
+  新版が常駐起動する。ポータブル版は実行中 exe を `.old.exe` へ退避して
+  置き換え、再起動する。旧版は新版の初回起動確認まで残り、
+  `pita update rollback` で戻せる。
+- 検証: 取得先URL固定＋SHA-256必須（API digest / `.sha256`）。
+  minisign署名は `UPDATE_PUBLIC_KEY` 設定後に必須化される
+  （鍵生成は所有者PC作業。Tauri版と同じ鍵・手順。未設定の間は
+  HTTPS + SHA-256 のみ）。設計と運用は docs/native-updater.md。
+- CLI: `update status|check|download|rollback` を追加。
+- リリース配布物の名前の約束とCI組み込み手順は docs/native-ci.md。
+  workflow変更は所有者のWeb UI作業（workflows権限なし）。
+
 ## 残る未実装
 
-- 自動更新第2段階（署名付き自動更新。鍵生成は所有者PC作業）
+- 自動更新の署名有効化（鍵生成・公開鍵設定・CI署名。所有者PC作業）
 - exeファイル自体のアイコン埋め込み（.ico／リソース。snapshot pushでは
   バイナリを送れないため、CIか実機側の作業になる）
 

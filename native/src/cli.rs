@@ -369,6 +369,7 @@ enum Command {
     TemplatesExport { path: Option<String> },
     Queue { mode: QueueMode, action: QueueAction },
     Autostart { action: AutostartAction },
+    Update { action: UpdateAction },
 }
 
 #[derive(Debug, PartialEq)]
@@ -376,6 +377,14 @@ enum AutostartAction {
     Status,
     Enable,
     Disable,
+}
+
+#[derive(Debug, PartialEq)]
+enum UpdateAction {
+    Status,
+    Check,
+    Download,
+    Rollback,
 }
 
 impl Command {
@@ -403,6 +412,12 @@ impl Command {
                 AutostartAction::Status => "autostart status",
                 AutostartAction::Enable => "autostart enable",
                 AutostartAction::Disable => "autostart disable",
+            },
+            Command::Update { action } => match action {
+                UpdateAction::Status => "update status",
+                UpdateAction::Check => "update check",
+                UpdateAction::Download => "update download",
+                UpdateAction::Rollback => "update rollback",
             },
             Command::Queue { mode, action } => match (mode, action) {
                 (QueueMode::Fifo, QueueAction::Start { .. }) => "fifo start",
@@ -438,7 +453,7 @@ struct Parsed {
 }
 
 /// 既知のコマンド名か（main 側の CLI/GUI 振り分け用）。
-const COMMAND_NAMES: [&str; 17] = [
+const COMMAND_NAMES: [&str; 18] = [
     "list",
     "ls",
     "search",
@@ -456,6 +471,7 @@ const COMMAND_NAMES: [&str; 17] = [
     "resume",
     "status",
     "autostart",
+    "update",
 ];
 
 /// 引数が CLI 呼び出しかどうか。main 側はこれが真のとき [`run_cli`] へ渡し、
@@ -754,6 +770,22 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
             };
             expect_no_args(&mut reader, "autostart")?;
             Ok(Command::Autostart { action })
+        }
+        "update" => {
+            let mut reader = ArgReader::new(tail);
+            let action = match reader.next().as_deref() {
+                None | Some("status") => UpdateAction::Status,
+                Some("check") => UpdateAction::Check,
+                Some("download") => UpdateAction::Download,
+                Some("rollback") => UpdateAction::Rollback,
+                Some(other) => {
+                    return Err(CliError::usage(format!(
+                        "update の不明な引数です: {other}（status / check / download / rollback）"
+                    )));
+                }
+            };
+            expect_no_args(&mut reader, "update")?;
+            Ok(Command::Update { action })
         }
         other => Err(CliError::usage(format!(
             "不明なコマンドです: {other}。`pita help` で一覧を見られます"
@@ -1062,6 +1094,11 @@ fn execute(parsed: &Parsed, stdin_text: &str) -> Result<Reply, CliError> {
             // 履歴ファイルには触らない（アンインストール前の解除にも使う）。
             return execute_autostart(action);
         }
+        Command::Update { action } => {
+            // 履歴ファイルには触らない。適用は GUI の確認ボタンから
+            // （常駐中の置き換え・再起動を CLI から勝手に行わない）。
+            return execute_update(action);
+        }
         _ => {}
     }
     let paths = resolve_paths(parsed.data.clone())?;
@@ -1128,6 +1165,103 @@ fn execute_autostart(action: &AutostartAction) -> Result<Reply, CliError> {
     ))
 }
 
+fn execute_update(action: &UpdateAction) -> Result<Reply, CliError> {
+    use crate::update;
+    let dir = storage::app_data_dir()
+        .map_err(|e| CliError::error("io_error", format!("保存先を決められません: {e}")))?;
+    let pending = update::PendingUpdate::load(&update::pending_path(&dir));
+    let pending_json = pending.as_ref().map(|p| {
+        json!({
+            "version": p.version,
+            "kind": match p.kind {
+                update::InstallKind::Installer => "installer",
+                update::InstallKind::Portable => "portable",
+            },
+            "staged_path": p.staged_path.display().to_string(),
+            "sha256": p.sha256,
+            "signature_verified": p.signature_verified,
+        })
+    });
+    match action {
+        UpdateAction::Status => {
+            let human = match &pending {
+                Some(p) => format!(
+                    "pita {}（適用待ち: v{}。設定の「更新を適用」で再起動します）",
+                    version(),
+                    p.version
+                ),
+                None => format!("pita {}（適用待ちの更新はありません）", version()),
+            };
+            Ok(Reply::read_only(
+                vec![
+                    ("version", json!(version())),
+                    ("pending_update", pending_json.unwrap_or(Value::Null)),
+                    (
+                        "signature_verification_configured",
+                        json!(update::UPDATE_PUBLIC_KEY.is_some()),
+                    ),
+                ],
+                human,
+            ))
+        }
+        UpdateAction::Check => match update::check_for_update() {
+            Some(info) => Ok(Reply::read_only(
+                vec![
+                    ("version", json!(version())),
+                    ("update_available", json!(true)),
+                    ("latest_version", json!(info.version)),
+                    ("url", json!(info.url)),
+                ],
+                format!("新しいバージョン v{} があります", info.version),
+            )),
+            None => Ok(Reply::read_only(
+                vec![
+                    ("version", json!(version())),
+                    ("update_available", json!(false)),
+                ],
+                "最新版です（または確認できませんでした）".to_string(),
+            )),
+        },
+        UpdateAction::Download => {
+            let Some(info) = update::check_for_update() else {
+                return Ok(Reply::read_only(
+                    vec![("update_available", json!(false))],
+                    "最新版です（または確認できませんでした）".to_string(),
+                ));
+            };
+            let pending =
+                update::stage_update(&info, update::current_install_kind(), &dir).map_err(|e| {
+                    CliError::error("update_error", format!("更新を取得できませんでした: {e}"))
+                })?;
+            Ok(Reply::read_only(
+                vec![
+                    ("update_available", json!(true)),
+                    ("latest_version", json!(pending.version)),
+                    ("staged_path", json!(pending.staged_path.display().to_string())),
+                    ("sha256", json!(pending.sha256)),
+                    ("signature_verified", json!(pending.signature_verified)),
+                ],
+                format!(
+                    "v{} を取得・検証しました。設定の「更新を適用」で再起動します",
+                    pending.version
+                ),
+            ))
+        }
+        UpdateAction::Rollback => {
+            let current = std::env::current_exe().map_err(|e| {
+                CliError::error("io_error", format!("exeの場所が分かりません: {e}"))
+            })?;
+            update::rollback_portable(&current)
+                .map_err(|e| CliError::error("update_error", e))?;
+            Ok(Reply::read_only(
+                vec![("rolled_back", json!(true))],
+                "旧版に戻しました。pita を再起動してください（常駐中なら先に終了してください）"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
 fn execute_with(
     command: &Command,
     paths: &Paths,
@@ -1136,7 +1270,10 @@ fn execute_with(
     stdin_text: &str,
 ) -> Result<Reply, CliError> {
     match command {
-        Command::Help | Command::Version | Command::Autostart { .. } => {
+        Command::Help
+        | Command::Version
+        | Command::Autostart { .. }
+        | Command::Update { .. } => {
             unreachable!("execute で処理済み")
         }
         Command::Status => {
@@ -1682,6 +1819,10 @@ FIFO/LIFO連続貼り付け（lifo も同じ形）:
   autostart [status|enable|disable]
                        Windows起動時の自動起動（既定で有効。ポータブル版を
                        消す前は disable で登録を解除する）
+  update [status|check|download|rollback]
+                       自動更新。check で新版確認、download で取得・検証して
+                       適用待ちにし、適用は設定画面の「更新を適用」から。
+                       rollback はポータブル版を旧版 (.old.exe) へ戻す
   status               全体の状態
   version              バージョン
   help                 この一覧
@@ -1918,6 +2059,8 @@ mod tests {
             vec!["pause", "extra"],
             vec!["autostart", "bogus"],
             vec!["autostart", "enable", "extra"],
+            vec!["update", "bogus"],
+            vec!["update", "check", "extra"],
         ] {
             let data = temp_data();
             let output = run(&data, &bad);
@@ -1934,9 +2077,11 @@ mod tests {
         assert!(is_cli_invocation(&args(&["--help"])));
         assert!(is_cli_invocation(&args(&["--version"])));
         assert!(is_cli_invocation(&args(&["autostart", "disable"])));
+        assert!(is_cli_invocation(&args(&["update", "check"])));
         assert!(!is_cli_invocation(&args(&[])));
         assert!(!is_cli_invocation(&args(&["--json"])));
         assert!(!is_cli_invocation(&args(&["--autostart"])));
+        assert!(!is_cli_invocation(&args(&["--after-update"])));
         assert!(!is_cli_invocation(&args(&["somefile.txt"])));
     }
 
@@ -1950,6 +2095,20 @@ mod tests {
         ] {
             let parsed = parse_args(&args(&args_in)).unwrap();
             assert_eq!(parsed.command, Command::Autostart { action });
+        }
+    }
+
+    #[test]
+    fn parse_update() {
+        for (args_in, action) in [
+            (vec!["update"], UpdateAction::Status),
+            (vec!["update", "status"], UpdateAction::Status),
+            (vec!["update", "check"], UpdateAction::Check),
+            (vec!["update", "download"], UpdateAction::Download),
+            (vec!["update", "rollback"], UpdateAction::Rollback),
+        ] {
+            let parsed = parse_args(&args(&args_in)).unwrap();
+            assert_eq!(parsed.command, Command::Update { action });
         }
     }
 

@@ -166,8 +166,9 @@ Windows ランナーより速く安いので、速いフィードバック用に
    Tauri 版の `pita-portable.zip` と名前が分かれているので衝突しない。
 4. ネイティブ版の自動更新は Tauri updater が使えないため、`latest.json`
    の生成は Tauri 版用としてそのまま残すか、切り替え時に廃止する。
-   ネイティブ版の更新検知は GitHub Releases API 方式（`src/update.rs`）で、
-   Releases ページへの誘導までが現行仕様。
+   ネイティブ版は GitHub Releases API 方式の自前自動更新
+   （`native/src/update.rs`、docs/native-updater.md）で、配布物の名前の
+   約束は下記「自動更新用のリリース配布物」。
 
 バージョン管理は、ネイティブ版では `native/Cargo.toml` の `version` が正
 （更新検知は `CARGO_PKG_VERSION` を使う）。タグ `v*` を打つ前に、
@@ -200,8 +201,9 @@ Tauri 版の 3 か所（`docs/updater.md`）と合わせて上げること。
   バイナリ名（`pita-native-win32.exe` のままか `pita.exe` か）。
 - コード署名（SmartScreen 警告対策）は現行同様未対応。配布を本格化する
   段階で別途判断する。
-- ネイティブ版の自動更新（署名検証付きダウンロード〜再起動）は未実装。
-  検知と Releases ページ誘導までが現行仕様。
+- ネイティブ版の自動更新は実装済み（2026-12-21、docs/native-updater.md）。
+  リリース配布物の名前の約束は下記「自動更新用のリリース配布物」。
+  署名有効化（鍵生成・公開鍵設定・CI署名）は所有者PC作業として残る。
 
 ## native版インストーラー（NSIS）のCI組み込み（2026-12-21追加）
 
@@ -244,3 +246,48 @@ CIでビルドするには、同ジョブの「Make portable zip」の後、
   ランナーは使い捨てなので実機の状態には影響しない。
 - リリース掲載は切り替え判断後。載せる場合は `release` ジョブの
   files に `pita-native-setup.exe` を足す。
+
+## 自動更新用のリリース配布物（2026-12-21追加）
+
+自動更新（docs/native-updater.md）は Releases の配布物を名前で選ぶ。
+`v*` タグのリリースには次を置くこと。workflow 変更は所有者が
+GitHub Web UI で行う（connector に workflows 権限なし）。
+
+- `pita-native-win32.exe`（ポータブル版。zip ではなく exe 単体も置く）
+- `pita-native-setup.exe`（インストーラー版）
+- 各配布物の `<名前>.sha256`（`<hex>  <名前>` 形式）
+- 署名有効化後は各配布物の `<名前>.sig`（minisign 署名。秘密鍵は
+  GitHub Secrets、公開鍵は `native/src/update.rs` の `UPDATE_PUBLIC_KEY`）
+
+`build-native-windows` ジョブでチェックサムを作るステップ例
+（インストーラービルドの後、upload の前。upload の path にも足す）:
+
+```yaml
+      - name: Make checksums for auto-update
+        shell: pwsh
+        run: |
+          foreach ($f in @("target/release/pita-native-win32.exe", "installer/pita-native-setup.exe")) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path $f -Leaf
+            "$hash  $name" | Set-Content -Encoding ascii "$f.sha256"
+          }
+```
+
+`release` ジョブでは、native artifact のダウンロード
+（上記「リリースへ載せる場合」）に加えて `files:` へ次を足す:
+
+```yaml
+            dist-native/pita-native-win32.exe
+            dist-native/pita-native-win32.exe.sha256
+            dist-native/pita-native-setup.exe
+            dist-native/pita-native-setup.exe.sha256
+```
+
+注意:
+
+- artifact 内の配置（`target/release/` や `installer/` のサブフォルダ）が
+  そのまま残る場合は、release 側で平らに置き直してから掲載する。
+  配布物名が上記と一致しないと自動更新は取得できない
+  （検知通知と手動ダウンロードには倒れる）。
+- バージョンは `native/Cargo.toml`・インストーラーの `VERSION`・
+  Tauri版3か所（docs/updater.md）を揃えてからタグを打つ。

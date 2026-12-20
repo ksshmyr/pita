@@ -411,6 +411,9 @@ pub struct Settings {
     pub seen_hints: HashSet<HintContext>,
     /// 呼び出し回数。初回ヒントの使用回数上限判定用（`hints.useCount`）。
     pub hint_use_count: u32,
+    /// 自動更新。true なら新版を裏でダウンロード・検証して適用待ちにし、
+    /// 適用（置き換え・再起動）はユーザーの確認後だけ行う。既定オン。
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -428,6 +431,7 @@ impl Default for Settings {
             sort_mode_dword: 0,
             seen_hints: HashSet::new(),
             hint_use_count: 0,
+            auto_update: true,
         }
     }
 }
@@ -502,6 +506,7 @@ impl Settings {
                 "appRules": self.app_exclude_rule_list(),
             },
             "sortMode": sort_mode_str(self.sort_mode_dword),
+            "autoUpdate": self.auto_update,
             "hints": {
                 "seen": seen,
                 "useCount": self.hint_use_count,
@@ -535,6 +540,9 @@ impl Settings {
         }
         if let Some(v) = record.get("autoPaste").and_then(Value::as_bool) {
             s.auto_paste = v;
+        }
+        if let Some(v) = record.get("autoUpdate").and_then(Value::as_bool) {
+            s.auto_update = v;
         }
         match record.get("displayPosition") {
             Some(Value::String(v)) => {
@@ -1267,6 +1275,7 @@ mod tests {
             sort_mode_dword: 2,
             seen_hints: HashSet::from([HintContext::First, HintContext::Snippets]),
             hint_use_count: 7,
+            auto_update: false,
         }
     }
 

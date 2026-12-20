@@ -57,6 +57,9 @@ sha2 = "0.10"
 base64 = "0.22"
 # getrandom: バックアップ用 salt/IV の乱数 (Windows では BCryptGenRandom)
 getrandom = "0.3"
+# minisign-verify: 自動更新ファイルの署名検証 (Ed25519、依存なし)。
+# Tauri updater と同じ minisign 形式なので、鍵生成後は同じ鍵で署名できる
+minisign-verify = "0.3"
 
 # サイズ計測用の release プロファイル。
 # panic=abort は付けない (付けるともう少し小さくなるが、パニック時の挙動が変わるため
