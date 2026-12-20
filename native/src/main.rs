@@ -57,13 +57,14 @@ use pita_native_win32::model::{self, History, Item, ItemKind, Queue, QueueMode, 
 use pita_native_win32::settings::{self, DisplayPosition, Settings, SummonHotkey, AUTOSTART_ARG};
 
 // ---- 配色: 既存 pita UI v3（墨色と生成り・ライト） ----
-const BG: (u8, u8, u8) = (0xf3, 0xee, 0xe3);
-const SURFACE: (u8, u8, u8) = (0xfa, 0xf6, 0xec);
+const BG: (u8, u8, u8) = (0xef, 0xe9, 0xdb);
+const SURFACE: (u8, u8, u8) = (0xfb, 0xf8, 0xf1);
+const HOVER_BG: (u8, u8, u8) = (0xf4, 0xee, 0xdf);
 const SUMI: (u8, u8, u8) = (0x26, 0x22, 0x1c);
 const MUTED: (u8, u8, u8) = (0x57, 0x50, 0x46);
 const BORDER: (u8, u8, u8) = (0xd6, 0xcd, 0xb8);
 const ON_SUMI: (u8, u8, u8) = SURFACE;
-const SELECTED_BG: (u8, u8, u8) = (0xe8, 0xdf, 0xc8);
+const SELECTED_BG: (u8, u8, u8) = (0xe9, 0xdf, 0xc6);
 
 // ---- コントロール ID ----
 const ID_EDIT: i32 = 1001;
@@ -244,6 +245,8 @@ struct App {
     prev_position: Option<(i32, i32)>,
     notice: String,
     mouse_down_index: Option<usize>,
+    hover_btn: HWND,
+    hover_row: Option<usize>,
     taskbar_created_msg: u32,
     hook_handle: Option<HHOOK>,
     quitting: bool,
@@ -346,6 +349,8 @@ impl App {
             prev_position: None,
             notice: String::new(),
             mouse_down_index: None,
+            hover_btn: HWND::default(),
+            hover_row: None,
             taskbar_created_msg: 0,
             hook_handle: None,
             quitting: false,
@@ -361,6 +366,11 @@ fn rgb(c: (u8, u8, u8)) -> COLORREF {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// DrawTextW 用。末尾 NUL を含めると豆腐として描かれるため付けない。
+fn wide_draw(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
 }
 
 fn scale(v: i32, dpi: u32) -> i32 {
@@ -693,8 +703,8 @@ unsafe fn layout(parent: HWND) {
         return;
     }
     let dpi = app.dpi;
-    let margin = scale(10, dpi);
-    let gap = scale(6, dpi);
+    let margin = scale(12, dpi);
+    let gap = scale(8, dpi);
     let w = (rc.right - rc.left - margin * 2).max(0);
     let mut y = margin;
 
@@ -710,19 +720,16 @@ unsafe fn layout(parent: HWND) {
     }
 
     // 検索行（クリアボタンはクエリがあるときだけ場所を取る）
-    let edit_h = scale(34, dpi);
-    let clear_w = if IsWindowVisible(app.clear_search).as_bool() {
-        scale(30, dpi)
-    } else {
-        0
-    };
+    let edit_h = scale(38, dpi);
+    // クリアボタンの場所は常時確保し、検索欄の幅が跳ねないようにする
+    let clear_w = scale(34, dpi);
     let _ = MoveWindow(app.edit, margin, y, w - clear_w, edit_h, true);
     if clear_w > 0 {
-        let _ = MoveWindow(app.clear_search, margin + w - clear_w, y, clear_w, edit_h, true);
+        let _ = MoveWindow(app.clear_search, margin + w - clear_w + scale(4, dpi), y + scale(4, dpi), clear_w - scale(4, dpi), edit_h - scale(8, dpi), true);
     }
     y += edit_h + gap;
 
-    let bar_h = scale(28, dpi);
+    let bar_h = scale(32, dpi);
     if IsWindowVisible(app.paused_label).as_bool() {
         let resume_w = scale(76, dpi);
         let _ = MoveWindow(app.paused_label, margin, y, w - resume_w - gap, bar_h, true);
@@ -777,7 +784,7 @@ unsafe fn layout(parent: HWND) {
         let _ = MoveWindow(app.add_snippet_btn, margin, y, scale(140, dpi), bar_h, true);
         y += bar_h + gap;
     }
-    let footer_h = scale(26, dpi);
+    let footer_h = scale(32, dpi);
     let hint_h = if IsWindowVisible(app.hint_label).as_bool() {
         scale(24, dpi) + gap
     } else {
@@ -800,7 +807,7 @@ unsafe fn layout(parent: HWND) {
         let _ = MoveWindow(app.hint_label, margin, hint_y, w - close_w - gap, scale(24, dpi), true);
         let _ = MoveWindow(app.hint_close, margin + w - close_w, hint_y, close_w, scale(24, dpi), true);
     }
-    let footer_y = y + body_h + gap;
+    let footer_y = y + body_h + gap + hint_h;
     let sort_w = scale(84, dpi);
     let settings_w = scale(56, dpi);
     let _ = MoveWindow(app.sort_btn, margin, footer_y, sort_w, footer_h, true);
@@ -826,7 +833,7 @@ unsafe fn layout(parent: HWND) {
 unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32) {
     let app = &*app_ptr(parent);
     let dpi = app.dpi;
-    let row_h = scale(24, dpi);
+    let row_h = scale(22, dpi);
     let gap = scale(4, dpi);
     let bottom = y + body_h;
     macro_rules! place {
@@ -884,10 +891,10 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     let note = app.set_controls[11];
     let close = app.set_controls[12];
     place!(patterns_label, scale(20, dpi), w);
-    let patterns_h = scale(44, dpi);
+    let patterns_h = scale(36, dpi);
     place!(app.set_patterns, patterns_h, w);
     place!(app_label, scale(20, dpi), w);
-    let rules_h = scale(36, dpi);
+    let rules_h = scale(32, dpi);
     place!(app.set_app_rules, rules_h, w);
     // 残りは注記と閉じるボタン
     let close_h = scale(28, dpi);
@@ -903,7 +910,7 @@ unsafe fn layout_editor(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32) {
     let dpi = app.dpi;
     let gap = scale(4, dpi);
     let label_h = scale(20, dpi);
-    let edit_h = scale(30, dpi);
+    let edit_h = scale(32, dpi);
     let bottom = y + body_h;
     let c = &app.ed_controls;
     // [group_label, group, note_label, note, body_label, body, save, cancel, delete]
@@ -911,7 +918,7 @@ unsafe fn layout_editor(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32) {
         let _ = MoveWindow(c[i], x, y, w, h, true);
         y += h + gap;
     }
-    let btn_h = scale(30, dpi);
+    let btn_h = scale(32, dpi);
     let body_edit_h = (bottom - y - btn_h - gap).max(scale(60, dpi));
     let _ = MoveWindow(c[5], x, y, w, body_edit_h, true);
     y += body_edit_h + gap;
@@ -934,8 +941,8 @@ unsafe fn layout_prompt(parent: HWND, x: i32, mut y: i32, w: i32, _body_h: i32) 
     y += scale(32, dpi) + gap;
     let half = (w - gap) / 2;
     let c = &app.prompt_controls;
-    let _ = MoveWindow(c[2], x, y, half, scale(30, dpi), true);
-    let _ = MoveWindow(c[3], x + half + gap, y, w - half - gap, scale(30, dpi), true);
+    let _ = MoveWindow(c[2], x, y, half, scale(32, dpi), true);
+    let _ = MoveWindow(c[3], x + half + gap, y, w - half - gap, scale(32, dpi), true);
 }
 
 unsafe fn cursor_index(parent: HWND) -> Option<usize> {
@@ -1034,8 +1041,75 @@ unsafe fn draw_thumbnail(hdc: HDC, item: &Item, rc: RECT) {
     );
 }
 
-/// owner-draw 本体。選択行は墨地、まとめ選択は地色＋番号、画像はサムネイル。
+/// 角丸矩形を塗って枠を描く（ボタン・キー枠用）。
+unsafe fn round_fill(hdc: HDC, rc: RECT, radius: i32, fill: (u8, u8, u8), border: (u8, u8, u8)) {
+    let brush = CreateSolidBrush(rgb(fill));
+    let pen = CreatePen(PS_SOLID, 1, rgb(border));
+    let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+/// プッシュボタンの自前描画。地は生成り、枠1px、角丸6px。
+/// 主操作（保存・まとめて貼る・貼る）だけ墨地にして階層を付ける。
+unsafe fn draw_button(parent: HWND, dis: &DRAWITEMSTRUCT) {
+    let app = &*app_ptr(parent);
+    let rc = dis.rcItem;
+    // 親地で角を消す
+    FillRect(dis.hDC, &rc, app.brush_bg);
+    let id = dis.CtlID as i32;
+    let primary = matches!(id, ID_ED_SAVE | ID_JOIN | ID_QUEUE_PASTE | ID_PROMPT_OK);
+    let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+    let disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
+    let hovered = app.hover_btn == dis.hwndItem;
+    let (fill, text_color, border) = if primary {
+        (SUMI, ON_SUMI, SUMI)
+    } else if pressed {
+        (SELECTED_BG, SUMI, MUTED)
+    } else if hovered {
+        (HOVER_BG, SUMI, MUTED)
+    } else {
+        (SURFACE, SUMI, BORDER)
+    };
+    let inset = RECT { left: rc.left, top: rc.top, right: rc.right - 1, bottom: rc.bottom - 1 };
+    round_fill(dis.hDC, inset, scale(6, app.dpi), fill, border);
+    if focused && !primary {
+        let f = RECT { left: rc.left + 2, top: rc.top + 2, right: rc.right - 3, bottom: rc.bottom - 3 };
+        let pen = CreatePen(PS_SOLID, 1, rgb(MUTED));
+        let old_p = SelectObject(dis.hDC, HGDIOBJ(pen.0));
+        let old_b = SelectObject(dis.hDC, GetStockObject(NULL_BRUSH));
+        let _ = RoundRect(dis.hDC, f.left, f.top, f.right, f.bottom, scale(4, app.dpi), scale(4, app.dpi));
+        SelectObject(dis.hDC, old_p);
+        SelectObject(dis.hDC, old_b);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+    let label = get_text(dis.hwndItem);
+    let old_font = SelectObject(dis.hDC, HGDIOBJ(app.font.0));
+    SetBkMode(dis.hDC, TRANSPARENT);
+    SetTextColor(dis.hDC, rgb(if disabled { MUTED } else { text_color }));
+    let mut text = wide_draw(&label);
+    let mut trc = rc;
+    if pressed {
+        trc.top += 1;
+        trc.bottom += 1;
+    }
+    DrawTextW(dis.hDC, &mut text, &mut trc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dis.hDC, old_font);
+}
+
+/// owner-draw 本体。選択行は淡い生成りの洗い＋左の墨バー（墨地反転はしない）。
+/// クイックキーは枠囲み、メタは実測幅、ホバー行だけ右端に操作を出す。
 unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
+    if dis.CtlType == ODT_BUTTON {
+        draw_button(parent, dis);
+        return;
+    }
     let app = &*app_ptr(parent);
     let rc = dis.rcItem;
     let selected_row = dis.itemState.0 & ODS_SELECTED.0 != 0;
@@ -1044,11 +1118,9 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
         return;
     }
     let index = dis.itemID as usize;
-
-    // 行の項目を解決する（履歴 or キュー）
     enum Row<'a> {
         History(&'a Item),
-        Queue(&'a Item, usize, usize), // item, position, queue index
+        Queue(&'a Item, usize, usize),
     }
     let row = match app.list_mode {
         ListMode::History => match app.visible.get(index).and_then(|id| app.history.get(*id)) {
@@ -1067,66 +1139,60 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
         Row::History(item) => (*item, None),
         Row::Queue(item, pos, qindex) => (*item, Some((*pos, *qindex))),
     };
-    let multi_selected =
-        matches!(row, Row::History(_)) && app.selected.contains(&item.id);
+    let multi_selected = matches!(row, Row::History(_)) && app.selected.contains(&item.id);
     let queue_done = queue_state.map(|(pos, qi)| pos < qi).unwrap_or(false);
     let queue_next = queue_state.map(|(pos, qi)| pos == qi).unwrap_or(false);
+    let hovered = app.hover_row == Some(index) && queue_state.is_none();
 
-    let bg_brush = if selected_row {
-        app.brush_sumi
-    } else if multi_selected {
-        app.brush_selected
+    let bg = if selected_row || multi_selected {
+        SELECTED_BG
+    } else if hovered {
+        HOVER_BG
     } else {
-        app.brush_surface
+        SURFACE
     };
-    FillRect(dis.hDC, &rc, bg_brush);
-    // まとめ選択の左バー
-    if multi_selected && !selected_row {
-        let bar = RECT {
-            right: rc.left + scale(3, app.dpi),
-            ..rc
-        };
+    let brush = CreateSolidBrush(rgb(bg));
+    FillRect(dis.hDC, &rc, brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    if selected_row || multi_selected {
+        let bar = RECT { right: rc.left + scale(3, app.dpi), ..rc };
         FillRect(dis.hDC, &bar, app.brush_sumi);
     }
 
     let old_font = SelectObject(dis.hDC, HGDIOBJ(app.font.0));
     SetBkMode(dis.hDC, TRANSPARENT);
-    let pad = scale(8, app.dpi);
-    let key_w = scale(20, app.dpi);
-    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-    let main_color = if selected_row {
-        ON_SUMI
-    } else if queue_done {
-        MUTED
-    } else {
-        SUMI
-    };
-    let sub_color = if selected_row { BORDER } else { MUTED };
+    let pad = scale(10, app.dpi);
+    let main_color = if queue_done { MUTED } else { SUMI };
+    let sub_color = MUTED;
 
-    // 左端: クイックキー（履歴）/ 順番（キュー）
-    SetTextColor(dis.hDC, rgb(sub_color));
+    // 左端: クイックキー枠（履歴）/ 順番（キュー）
     let left_label = match queue_state {
-        Some((pos, qi)) => {
-            if pos < qi {
-                "済".to_string()
-            } else {
-                format!("{}", pos - qi + 1)
-            }
-        }
-        None => model::quick_key_for_index(index)
-            .map(|c| c.to_string())
-            .unwrap_or_default(),
+        Some((pos, qi)) => if pos < qi { "済".to_string() } else { format!("{}", pos - qi + 1) },
+        None => model::quick_key_for_index(index).map(|c| c.to_string()).unwrap_or_default(),
     };
-    let mut key_rc = RECT {
+    let chip_w = scale(20, app.dpi);
+    let chip_h = scale(20, app.dpi);
+    let chip = RECT {
         left: rc.left + pad,
-        right: rc.left + pad + key_w,
-        ..rc
+        top: rc.top + (rc.bottom - rc.top - chip_h) / 2,
+        right: rc.left + pad + chip_w,
+        bottom: rc.top + (rc.bottom - rc.top + chip_h) / 2,
     };
-    let mut key_text = wide(&left_label);
-    DrawTextW(dis.hDC, &mut key_text, &mut key_rc, flags);
-
-    let mut text_left = rc.left + pad + key_w;
-    // 画像サムネイル
+    if !left_label.is_empty() {
+        let (fill, border, tc) = if selected_row {
+            (SUMI, SUMI, ON_SUMI)
+        } else {
+            (SURFACE, BORDER, MUTED)
+        };
+        round_fill(dis.hDC, chip, scale(5, app.dpi), fill, border);
+        SelectObject(dis.hDC, HGDIOBJ(app.font_small.0));
+        SetTextColor(dis.hDC, rgb(tc));
+        let mut t = wide_draw(&left_label);
+        let mut trc = chip;
+        DrawTextW(dis.hDC, &mut t, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dis.hDC, HGDIOBJ(app.font.0));
+    }
+    let mut text_left = rc.left + pad + chip_w + scale(8, app.dpi);
     if item.kind == ItemKind::Image {
         let thumb_w = scale(40, app.dpi);
         let thumb_h = (rc.bottom - rc.top - scale(6, app.dpi)).max(1);
@@ -1137,19 +1203,37 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
             bottom: rc.top + scale(3, app.dpi) + thumb_h,
         };
         draw_thumbnail(dis.hDC, item, thumb_rc);
-        text_left += thumb_w + pad;
+        text_left += thumb_w + scale(8, app.dpi);
     }
 
-    // 右端メタ情報（ピン・行数・相対時刻・使用回数・選択番号）
-    let mut meta_parts: Vec<String> = Vec::new();
-    if let Some(order) = if multi_selected {
-        selected_order(app, item.id)
-    } else {
-        None
-    } {
-        meta_parts.push(format!("[{order}]"));
+    // 右端: ホバー/カーソル行の操作（ピン・編集・削除）。場所はその行だけ使う。
+    let show_actions = queue_state.is_none() && (hovered || selected_row);
+    let actions_w = if show_actions { scale(78, app.dpi) } else { 0 };
+    if show_actions {
+        SelectObject(dis.hDC, HGDIOBJ(app.font_small.0));
+        let glyphs = [if item.pinned { "★" } else { "☆" }, "編集", "×"];
+        for (i, g) in glyphs.iter().enumerate() {
+            let cell = RECT {
+                left: rc.right - pad - actions_w + scale(26, app.dpi) * i as i32,
+                right: rc.right - pad - actions_w + scale(26, app.dpi) * (i as i32 + 1),
+                ..rc
+            };
+            SetTextColor(dis.hDC, rgb(if i == 0 && item.pinned { SUMI } else { MUTED }));
+            let mut t = wide_draw(g);
+            let mut trc = cell;
+            DrawTextW(dis.hDC, &mut t, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dis.hDC, HGDIOBJ(app.font.0));
     }
-    if item.pinned {
+
+    // メタ情報は実測幅（固定110pxで本文を圧迫しない）
+    let mut meta_parts: Vec<String> = Vec::new();
+    if multi_selected {
+        if let Some(order) = selected_order(app, item.id) {
+            meta_parts.push(format!("[{order}]"));
+        }
+    }
+    if item.pinned && !show_actions {
         meta_parts.push("★".to_string());
     }
     if item.line_count() > 1 {
@@ -1160,25 +1244,23 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
         meta_parts.push(format!("×{}", item.use_count));
     }
     let meta = meta_parts.join(" ");
-    let meta_w = scale(110, app.dpi);
-    let old_small = SelectObject(dis.hDC, HGDIOBJ(app.font_small.0));
+    SelectObject(dis.hDC, HGDIOBJ(app.font_small.0));
+    let mut size = SIZE::default();
+    let meta_wide = wide_draw(&meta);
+    let _ = GetTextExtentPoint32W(dis.hDC, &meta_wide, &mut size);
+    let meta_w = size.cx.min(scale(130, app.dpi));
     SetTextColor(dis.hDC, rgb(sub_color));
     let mut meta_rc = RECT {
-        left: rc.right - pad - meta_w,
-        right: rc.right - pad,
+        left: rc.right - pad - actions_w - meta_w,
+        right: rc.right - pad - actions_w,
         ..rc
     };
-    let mut meta_text = wide(&meta);
-    DrawTextW(
-        dis.hDC,
-        &mut meta_text,
-        &mut meta_rc,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    let mut meta_text = wide_draw(&meta);
+    DrawTextW(dis.hDC, &mut meta_text, &mut meta_rc,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dis.hDC, HGDIOBJ(app.font.0));
 
-    // 本文（1行目）。キューの次は太字の代わりに「▶」を付ける
-    SetTextColor(dis.hDC, rgb(main_color));
+    // 本文。グループ・メモは淡色の添えとして後ろに置く
     let body = if queue_next {
         format!("▶ {}", item.first_line())
     } else if item.kind == ItemKind::Image {
@@ -1186,48 +1268,41 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
     } else {
         item.first_line()
     };
-    // グループ・メモがあれば本文の後ろに添える
-    let body = if !item.group.is_empty() || !item.note.is_empty() {
-        let extra = [item.group.as_str(), item.note.as_str()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        format!("{body}  （{extra}）")
+    let extra = [item.group.as_str(), item.note.as_str()]
+        .iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    let body_right = (rc.right - pad - actions_w - meta_w - scale(8, app.dpi)).max(text_left);
+    SetTextColor(dis.hDC, rgb(main_color));
+    let mut text_rc = RECT { left: text_left, right: body_right, ..rc };
+    if extra.is_empty() {
+        let mut text = wide_draw(&body);
+        DrawTextW(dis.hDC, &mut text, &mut text_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     } else {
-        body
-    };
-    let mut text_rc = RECT {
-        left: text_left,
-        right: (rc.right - pad - meta_w - gap_small(app.dpi)).max(text_left),
-        ..rc
-    };
-    let mut text = wide(&body);
-    DrawTextW(dis.hDC, &mut text, &mut text_rc, flags);
+        // 本文を先に実測し、余った幅にだけ添えを出す（本文の識別を優先）
+        let mut bsize = SIZE::default();
+        let _ = GetTextExtentPoint32W(dis.hDC, &wide_draw(&body), &mut bsize);
+        let avail = body_right - text_left;
+        if bsize.cx >= avail {
+            let mut text = wide_draw(&body);
+            DrawTextW(dis.hDC, &mut text, &mut text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        } else {
+            let mut text = wide_draw(&body);
+            DrawTextW(dis.hDC, &mut text, &mut text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dis.hDC, HGDIOBJ(app.font_small.0));
+            SetTextColor(dis.hDC, rgb(sub_color));
+            let mut erc = RECT { left: text_left + bsize.cx + scale(8, app.dpi), right: body_right, ..rc };
+            let mut etext = wide_draw(&extra);
+            DrawTextW(dis.hDC, &mut etext, &mut erc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dis.hDC, HGDIOBJ(app.font.0));
+        }
+    }
 
-    if !selected_row {
-        let line = RECT {
-            top: rc.bottom - 1,
-            ..rc
-        };
-        FillRect(dis.hDC, &line, app.brush_border);
-    }
-    if dis.itemState.0 & ODS_FOCUS.0 != 0 {
-        let focus = RECT {
-            left: rc.left + 1,
-            top: rc.top + 1,
-            right: rc.right - 1,
-            bottom: rc.bottom - 1,
-        };
-        let _ = DrawFocusRect(dis.hDC, &focus);
-    }
+    let line = RECT { top: rc.bottom - 1, ..rc };
+    FillRect(dis.hDC, &line, app.brush_border);
     SelectObject(dis.hDC, old_font);
-    let _ = old_small;
-}
-
-fn gap_small(dpi: u32) -> i32 {
-    scale(6, dpi)
 }
 
 /// 作業領域（タスクバーを除く）からはみ出さないよう寄せる。
@@ -2261,9 +2336,9 @@ unsafe fn sync_settings_controls(parent: HWND) {
     set_text(
         app.set_hotkey,
         &if app.capturing_hotkey {
-            "キーを押してください…（Escで取消）".to_string()
+            "キーを押す…（Esc取消）".to_string()
         } else {
-            format!("呼び出しキー: {}（変更）", app.settings.summon.label())
+            format!("キー: {}（変更）", app.settings.summon.label())
         },
     );
     set_text(
@@ -3298,6 +3373,68 @@ unsafe extern "system" fn control_proc(
     let is_settings = !is_edit && !is_list && !in_editor && !in_prompt;
 
     match msg {
+        WM_PAINT if is_edit => {
+            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if get_text(hwnd).is_empty() && !(*app).composing {
+                let hdc = GetDC(Some(hwnd));
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                rc.left += scale(10, (*app).dpi);
+                let old = SelectObject(hdc, HGDIOBJ((*app).font.0));
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, rgb(MUTED));
+                let mut t = wide_draw("検索…（タイプで絞り込み）");
+                DrawTextW(hdc, &mut t, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(hdc, old);
+                let _ = ReleaseDC(Some(hwnd), hdc);
+            }
+            return r;
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            if is_list {
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                let item_h = SendMessageW(hwnd, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
+                let top = SendMessageW(hwnd, LB_GETTOPINDEX, None, None).0.max(0) as usize;
+                let count = SendMessageW(hwnd, LB_GETCOUNT, None, None).0.max(0) as usize;
+                let idx = top + (y.max(0) / item_h) as usize;
+                let next = if idx < count { Some(idx) } else { None };
+                if (*app).hover_row != next {
+                    (*app).hover_row = next;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if (*app).hover_btn != hwnd {
+                let old = (*app).hover_btn;
+                (*app).hover_btn = hwnd;
+                if !old.0.is_null() {
+                    let _ = InvalidateRect(Some(old), None, false);
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        WM_MOUSELEAVE => {
+            if is_list {
+                if (*app).hover_row.is_some() {
+                    (*app).hover_row = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if (*app).hover_btn == hwnd {
+                (*app).hover_btn = HWND::default();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let _ = InvalidateRect(Some(parent), None, false);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
         WM_IME_STARTCOMPOSITION => (*app).composing = true,
         WM_IME_ENDCOMPOSITION => (*app).composing = false,
         WM_KEYDOWN | WM_SYSKEYDOWN if !(*app).composing => {
@@ -3416,6 +3553,31 @@ unsafe extern "system" fn control_proc(
             if outside {
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
             }
+            // 右端の操作（☆ ✎ ×）: ホバー行にだけ出る帯
+            if (*app).list_mode == ListMode::History && !key_down(VK_CONTROL) && !key_down(VK_SHIFT) {
+                let mut lrc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut lrc);
+                let dpi = (*app).dpi;
+                let zone_left = lrc.right - scale(10, dpi) - scale(78, dpi);
+                if x >= zone_left && x < lrc.right - scale(10, dpi) {
+                    if let Some(id) = (&(*app).visible).get(index).copied() {
+                        let cell = ((x - zone_left) / scale(26, dpi)).clamp(0, 2);
+                        match cell {
+                            0 => {
+                                (*app).history.toggle_pin(id);
+                                mark_history_dirty(parent);
+                                refilter(parent);
+                            }
+                            1 => open_editor(parent, Some(id)),
+                            _ => {
+                                set_cursor(parent, index);
+                                delete_cursor_item(parent);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
             let ctrl = key_down(VK_CONTROL);
             let shift = key_down(VK_SHIFT);
             if (*app).list_mode == ListMode::History && (ctrl || shift) {
@@ -3503,6 +3665,13 @@ unsafe fn create_control(
     style: u32,
     id: i32,
 ) -> HWND {
+    // プッシュボタンは自前描画（標準ボタンの古い見た目を避ける）。
+    // チェックボックスは OS 標準のまま（状態の読み取りやすさ優先）。
+    let style = if class == w!("BUTTON") && style & BS_AUTOCHECKBOX as u32 == 0 {
+        style | BS_OWNERDRAW as u32
+    } else {
+        style
+    };
     CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class,
@@ -3566,6 +3735,46 @@ unsafe fn apply_fonts(app: &App) {
     }
 }
 
+/// EDIT / LISTBOX の周りに平たい1px枠を描く（WS_BORDER の窪み枠の代替）。
+/// フォーカス中の検索欄だけ墨色にして現在地を示す。
+unsafe fn paint_control_borders(parent: HWND, hdc: HDC) {
+    let app = &*app_ptr(parent);
+    let mut targets: Vec<HWND> = vec![app.edit, app.list];
+    targets.extend(app.ed_controls.iter().copied());
+    targets.extend(app.prompt_controls.iter().copied());
+    targets.extend(app.set_controls.iter().copied());
+    let focus = GetFocus();
+    for ctl in targets {
+        if ctl.0.is_null() || !IsWindowVisible(ctl).as_bool() {
+            continue;
+        }
+        // EDIT と LISTBOX だけ（ボタン・ラベルは自前/枠なし）
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(ctl, &mut class);
+        let name = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        if name != "Edit" && name != "ListBox" {
+            continue;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(ctl, &mut rc).is_err() {
+            continue;
+        }
+        let mut tl = POINT { x: rc.left, y: rc.top };
+        let mut br = POINT { x: rc.right, y: rc.bottom };
+        let _ = ScreenToClient(parent, &mut tl);
+        let _ = ScreenToClient(parent, &mut br);
+        let border = if ctl == focus { SUMI } else { BORDER };
+        let pen = CreatePen(PS_SOLID, 1, rgb(border));
+        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let _ = RoundRect(hdc, tl.x - 1, tl.y - 1, br.x + 1, br.y + 1,
+            scale(8, app.dpi), scale(8, app.dpi));
+        SelectObject(hdc, old_p);
+        SelectObject(hdc, old_b);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
 unsafe fn create_controls(parent: HWND) -> bool {
     let app = &mut *app_ptr(parent);
     let inst = app.instance;
@@ -3574,7 +3783,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         inst,
         w!("EDIT"),
         PCWSTR::null(),
-        WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
         ID_EDIT,
     );
     app.list = create_control(
@@ -3583,7 +3792,6 @@ unsafe fn create_controls(parent: HWND) -> bool {
         w!("LISTBOX"),
         PCWSTR::null(),
         WS_TABSTOP.0
-            | WS_BORDER.0
             | WS_VSCROLL.0
             | LBS_OWNERDRAWFIXED as u32
             | LBS_HASSTRINGS as u32
@@ -3637,7 +3845,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         ID_PAUSED_LABEL,
     );
     app.resume_btn = create_control(parent, inst, w!("BUTTON"), w!("再開する"), WS_TABSTOP.0, ID_RESUME);
-    app.add_snippet_btn = create_control(parent, inst, w!("BUTTON"), w!("＋ 定型文を追加"), WS_TABSTOP.0, ID_ADD_SNIPPET);
+    app.add_snippet_btn = create_control(parent, inst, w!("BUTTON"), w!("＋ 定型文"), WS_TABSTOP.0, ID_ADD_SNIPPET);
     app.hint_label = create_control(
         parent,
         inst,
@@ -3650,21 +3858,21 @@ unsafe fn create_controls(parent: HWND) -> bool {
 
     // 定型文エディタ（グループ・メモ・本文）。設定画面と同じく全面切替。
     let ed_group_label = create_control(parent, inst, w!("STATIC"), w!("グループ"), SS_LEFT.0 | SS_CENTERIMAGE.0, ID_ED_GROUP_LABEL);
-    app.ed_group = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32, ID_ED_GROUP);
+    app.ed_group = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, ID_ED_GROUP);
     let ed_note_label = create_control(parent, inst, w!("STATIC"), w!("メモ（検索対象）"), SS_LEFT.0 | SS_CENTERIMAGE.0, ID_ED_NOTE_LABEL);
-    app.ed_note = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32, ID_ED_NOTE);
+    app.ed_note = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, ID_ED_NOTE);
     let ed_body_label = create_control(parent, inst, w!("STATIC"), w!("本文（{{date}} {{clipboard}} 等のマクロ可）"), SS_LEFT.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0, ID_ED_BODY_LABEL);
     app.ed_body = create_control(
         parent,
         inst,
         w!("EDIT"),
         PCWSTR::null(),
-        WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
+        WS_TABSTOP.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
         ID_ED_BODY,
     );
-    let ed_save = create_control(parent, inst, w!("BUTTON"), w!("定型文を保存 (Ctrl+Enter)"), WS_TABSTOP.0, ID_ED_SAVE);
-    let ed_cancel = create_control(parent, inst, w!("BUTTON"), w!("編集をやめる (Esc)"), WS_TABSTOP.0, ID_ED_CANCEL);
-    app.ed_delete = create_control(parent, inst, w!("BUTTON"), w!("定型文を削除"), WS_TABSTOP.0, ID_ED_DELETE);
+    let ed_save = create_control(parent, inst, w!("BUTTON"), w!("保存 (Ctrl+Enter)"), WS_TABSTOP.0, ID_ED_SAVE);
+    let ed_cancel = create_control(parent, inst, w!("BUTTON"), w!("やめる (Esc)"), WS_TABSTOP.0, ID_ED_CANCEL);
+    app.ed_delete = create_control(parent, inst, w!("BUTTON"), w!("削除する"), WS_TABSTOP.0, ID_ED_DELETE);
     app.ed_controls = vec![
         ed_group_label, app.ed_group, ed_note_label, app.ed_note, ed_body_label,
         app.ed_body, ed_save, ed_cancel, app.ed_delete,
@@ -3677,7 +3885,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         inst,
         w!("EDIT"),
         PCWSTR::null(),
-        WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
+        WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
         ID_PROMPT_EDIT,
     );
     let prompt_ok = create_control(parent, inst, w!("BUTTON"), w!("決定 (Enter)"), WS_TABSTOP.0, ID_PROMPT_OK);
@@ -3747,7 +3955,6 @@ unsafe fn create_controls(parent: HWND) -> bool {
         w!("EDIT"),
         PCWSTR::null(),
         WS_TABSTOP.0
-            | WS_BORDER.0
             | WS_VSCROLL.0
             | ES_MULTILINE as u32
             | ES_AUTOVSCROLL as u32
@@ -3760,16 +3967,15 @@ unsafe fn create_controls(parent: HWND) -> bool {
         w!("EDIT"),
         PCWSTR::null(),
         WS_TABSTOP.0
-            | WS_BORDER.0
             | WS_VSCROLL.0
             | ES_MULTILINE as u32
             | ES_AUTOVSCROLL as u32
             | ES_WANTRETURN as u32,
         ID_SET_APP_RULES,
     );
-    let set_backup_export = create_control(parent, inst, w!("BUTTON"), w!("バックアップを書き出す"), WS_TABSTOP.0, ID_SET_BACKUP_EXPORT);
-    let set_backup_import = create_control(parent, inst, w!("BUTTON"), w!("バックアップを読み込む"), WS_TABSTOP.0, ID_SET_BACKUP_IMPORT);
-    let set_update_check = create_control(parent, inst, w!("BUTTON"), w!("更新を確認する"), WS_TABSTOP.0, ID_SET_UPDATE_CHECK);
+    let set_backup_export = create_control(parent, inst, w!("BUTTON"), w!("書き出す"), WS_TABSTOP.0, ID_SET_BACKUP_EXPORT);
+    let set_backup_import = create_control(parent, inst, w!("BUTTON"), w!("読み込む"), WS_TABSTOP.0, ID_SET_BACKUP_IMPORT);
+    let set_update_check = create_control(parent, inst, w!("BUTTON"), w!("更新確認"), WS_TABSTOP.0, ID_SET_UPDATE_CHECK);
     app.set_controls = vec![
         app.set_paused,
         app.set_autopaste,
@@ -3798,6 +4004,15 @@ unsafe fn create_controls(parent: HWND) -> bool {
     }
     subclass(app.edit);
     subclass(app.list);
+    for hwnd in [
+        app.clear_search, app.sort_btn, app.settings_btn, app.join_btn,
+        app.fifo_btn, app.lifo_btn, app.lines_btn, app.clear_sel_btn,
+        app.queue_paste_btn, app.queue_undo_btn, app.queue_join_btn,
+        app.queue_toggle_btn, app.queue_stop_btn, app.resume_btn,
+        app.add_snippet_btn, app.hint_close,
+    ] {
+        subclass(hwnd);
+    }
     for hwnd in app.set_controls.clone() {
         subclass(hwnd);
     }
@@ -3811,14 +4026,14 @@ unsafe fn create_controls(parent: HWND) -> bool {
         app.edit,
         EM_SETCUEBANNER,
         Some(WPARAM(1)),
-        Some(LPARAM(w!("検索（タイプで絞り込み）").as_ptr() as isize)),
+        Some(LPARAM(w!("検索…（タイプで絞り込み）").as_ptr() as isize)),
     );
     let dpi = app.dpi;
     SendMessageW(
         app.list,
         LB_SETITEMHEIGHT,
         Some(WPARAM(0)),
-        Some(LPARAM(scale(30, dpi) as isize)),
+        Some(LPARAM(scale(32, dpi) as isize)),
     );
     apply_fonts(app);
     true
@@ -4164,7 +4379,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 list,
                 LB_SETITEMHEIGHT,
                 Some(WPARAM(0)),
-                Some(LPARAM(scale(30, dpi) as isize)),
+                Some(LPARAM(scale(32, dpi) as isize)),
             );
             let suggested = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
@@ -4263,6 +4478,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CTLCOLORBTN => {
             let app = &*app_ptr(hwnd);
             colorize(wparam, SUMI, BG, app.brush_bg)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_control_borders(hwnd, hdc);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
         }
         WM_ERASEBKGND => {
             let app = &*app_ptr(hwnd);
