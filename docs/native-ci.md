@@ -202,3 +202,45 @@ Tauri 版の 3 か所（`docs/updater.md`）と合わせて上げること。
   段階で別途判断する。
 - ネイティブ版の自動更新（署名検証付きダウンロード〜再起動）は未実装。
   検知と Releases ページ誘導までが現行仕様。
+
+## native版インストーラー（NSIS）のCI組み込み（2026-12-21追加）
+
+`build-native-windows` ジョブ自体は2026-12-20にWeb UIで挿入済み
+（Run #33で成功、exe 2,351,104 bytes）。インストーラーは
+`native/installer/pita-native.nsi`（ユーザー単位、自動起動既定オン、
+アンインストールで解除。仕様はスクリプト冒頭コメント）。
+CIでビルドするには、同ジョブの「Make portable zip」の後、
+「Upload native exe」の前に次の3ステップを挿入し、upload の path に
+`native/installer/pita-native-setup.exe` を1行足す。
+挿入は所有者がGitHub Web UIで行う（connectorにworkflows権限なし）。
+
+```yaml
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Build native installer (NSIS)
+        shell: pwsh
+        run: |
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          & $makensis /DEXE_PATH="$PWD\target\release\pita-native-win32.exe" installer\pita-native.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Get-Item installer\pita-native-setup.exe
+          "$($setup.Name): $($setup.Length) bytes" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      # サイレントインストール→自動起動の既定登録→オフ保持→
+      # アンインストールで解除、までランナー上で実測する
+      - name: Test native installer (silent install/uninstall)
+        shell: pwsh
+        run: ./installer/test-installer.ps1 -SetupPath "$PWD\installer\pita-native-setup.exe"
+```
+
+注意:
+
+- ジョブの `working-directory: native` 前提の相対パス。
+- バージョンはスクリプトの `VERSION` 既定値（`native/Cargo.toml` と
+  合わせて上げる。CIから `/DVERSION=x.y.z` で渡してもよい）。
+- スモークテストはレジストリの Run / マーカーを初期化してから回す。
+  ランナーは使い捨てなので実機の状態には影響しない。
+- リリース掲載は切り替え判断後。載せる場合は `release` ジョブの
+  files に `pita-native-setup.exe` を足す。

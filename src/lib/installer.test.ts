@@ -4,6 +4,8 @@ import hooks from '../../src-tauri/windows/hooks.nsh?raw'
 import wxs from '../../src-tauri/windows/fragments/autostart.wxs?raw'
 import tauriLib from '../../src-tauri/src/lib.rs?raw'
 import nativeSettings from '../../native/src/settings.rs?raw'
+import nativeNsi from '../../native/installer/pita-native.nsi?raw'
+import nativeMain from '../../native/src/main.rs?raw'
 
 /**
  * インストーラーの自動起動既定オンが、NSIS / MSI / アプリ側で
@@ -64,6 +66,35 @@ describe('installer autostart default', () => {
     // アンインストールで消す。メジャーアップグレードでは消さない
     expect(wxs).toContain('REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE')
     expect(wxs).toContain('delete HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run')
+  })
+
+  it('native NSIS installer registers on first install, preserves off, removes on uninstall', () => {
+    expect(nativeNsi).toContain('RequestExecutionLevel user')
+    expect(nativeNsi).toContain('AutostartConfigured')
+    expect(nativeNsi).toContain(
+      'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "pita"',
+    )
+    expect(nativeNsi).toContain('--autostart')
+    expect(nativeNsi).toContain('StartupApproved\\Run')
+    expect(nativeNsi).toContain('020000000000000000000000')
+    expect(nativeNsi).toContain('$PitaAutostartConfigured != 1')
+    expect(nativeNsi).toContain('$PitaAutostartRegistered != ""')
+    expect(nativeNsi).toContain('Section "Uninstall"')
+    expect(nativeNsi).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "pita"',
+    )
+    expect(nativeNsi).toContain('WriteUninstaller')
+  })
+
+  it('native settings screen has snippet CSV import/export buttons', () => {
+    expect(nativeMain).toContain('CSV取り込み')
+    expect(nativeMain).toContain('CSV書き出し')
+    expect(nativeMain).toContain('start_csv_import')
+    expect(nativeMain).toContain('start_csv_export')
+    // CLIと同じcore処理を使う
+    expect(nativeMain).toContain('core_templates::import_templates')
+    expect(nativeMain).toContain('core_templates::templates_to_csv')
+    expect(nativeMain).toContain('core_templates::decode_csv_bytes')
   })
 
   it('app side shares the same marker', () => {

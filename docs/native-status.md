@@ -66,7 +66,6 @@ GUI-CLI同期、設定統合）を実装した。
 - 自動更新第2段階（署名付き自動更新。鍵生成は所有者PC作業）
 - exeファイル自体のアイコン埋め込み（.ico／リソース。snapshot pushでは
   バイナリを送れないため、CIか実機側の作業になる）
-- 設定画面の定型文CSV入出力ボタン（CLI経由は可）
 
 ## CI
 
@@ -96,3 +95,17 @@ hover/押下/フォーカス状態、主操作だけ墨地）、選択行は墨�
 右端に☆・編集・×を出しクリック可、検索欄プレースホルダ自前描画と
 クリアボタンの場所常時確保（隣が跳ねない）、EDIT/LISTBOXの窪み枠を
 平たい1px枠へ。実機の見た目・IME・フックは未検証のまま。
+
+## インストーラーと定型文CSVボタン（2026-12-21）
+
+- NSISインストーラー `native/installer/pita-native.nsi`: ユーザー単位
+  （管理者不要）、既定配置 `%LOCALAPPDATA%\Programs\pita-native`、
+  スタートメニュー登録、アンインストーラー付き。自動起動はTauri版と
+  同じ仕様（初回既定オン、オフの選択は再インストールでも守る、
+  アンインストールで解除。RunがTauri版など別場所を指す場合は守る）。
+  CIでのビルドとサイレント入出力スモークテスト
+  （`native/installer/test-installer.ps1`）の手順は docs/native-ci.md。
+  workflowへのステップ追加は所有者のWeb UI作業（workflows権限なし）。
+- 設定画面に「CSV取り込み」「CSV書き出し」ボタンを追加。CLIの
+  templates import/export と同じcore処理（UTF-8 / Shift_JIS取り込み、
+  書き出しはExcel向けBOM付きUTF-8、Tauri版と同じ）。

@@ -14,7 +14,7 @@
 //! core/ との接続（2026-12-20 時点）:
 //!   - 接続済み: 除外判定、定型文マクロ展開、履歴の保存・読込
 //!     （storage: DPAPI history.dpapi。画像は DIB⇔PNG data URL 変換で保持）、
-//!     定型文エディタ、バックアップ／更新確認のUI入口、ヒント表示、
+//!     定型文エディタ、バックアップ／更新確認／定型文CSV入出力のUI入口、ヒント表示、
 //!     専用アイコン、GUI-CLI同期（sync: 世代番号＋三方マージ）、
 //!     設定統合（settings.json。CLI pause もここへ反映される）
 //!   - 履歴・検索・キューは `model` のシェル側表現（core と仕様同一。
@@ -50,6 +50,7 @@ use windows::{
 };
 
 use clipboard_io::{ClipboardContent, ClipboardSource};
+use pita_native_win32::core::templates as core_templates;
 use pita_native_win32::core::{app_exclude as core_app, exclude as core_exclude, macro_expand};
 use pita_native_win32::core::hint as core_hint;
 use pita_native_win32::{backup, storage, sync, update};
@@ -93,6 +94,8 @@ const ID_HINT_CLOSE: i32 = 1035;
 const ID_SET_BACKUP_EXPORT: i32 = 1118;
 const ID_SET_BACKUP_IMPORT: i32 = 1119;
 const ID_SET_UPDATE_CHECK: i32 = 1120;
+const ID_SET_CSV_IMPORT: i32 = 1121;
+const ID_SET_CSV_EXPORT: i32 = 1122;
 const ID_ED_GROUP_LABEL: i32 = 1201;
 const ID_ED_GROUP: i32 = 1202;
 const ID_ED_NOTE_LABEL: i32 = 1203;
@@ -878,11 +881,19 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     let _ = MoveWindow(reset, x + w - reset_w, y, reset_w, row_h, true);
     y += row_h + gap;
 
-    // バックアップ／更新確認（set_controls 末尾3つ）
+    // バックアップ／更新確認（set_controls[17..20]）
     {
         let third = (w - gap * 2) / 3;
         for (i, btn) in app.set_controls[17..20].iter().enumerate() {
             let _ = MoveWindow(*btn, x + (third + gap) * i as i32, y, third, scale(28, dpi), true);
+        }
+        y += scale(28, dpi) + gap;
+    }
+    // 定型文CSV入出力（set_controls[20..22]）
+    {
+        let half = (w - gap) / 2;
+        for (i, btn) in app.set_controls[20..22].iter().enumerate() {
+            let _ = MoveWindow(*btn, x + (half + gap) * i as i32, y, half, scale(28, dpi), true);
         }
         y += scale(28, dpi) + gap;
     }
@@ -2640,19 +2651,23 @@ unsafe fn apply_storage_items(parent: HWND, items: Vec<storage::HistoryItem>) {
     }
 }
 
-unsafe fn pick_file(parent: HWND, save: bool, title: &str) -> Option<std::path::PathBuf> {
+unsafe fn pick_file(
+    parent: HWND,
+    save: bool,
+    title: &str,
+    default_name: &str,
+    filter_text: &str,
+) -> Option<std::path::PathBuf> {
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
         OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buf = vec![0u16; 1024];
     if save {
-        let name: Vec<u16> = "pita-backup.json\0".encode_utf16().collect();
+        let name: Vec<u16> = format!("{default_name}\0").encode_utf16().collect();
         buf[..name.len()].copy_from_slice(&name);
     }
-    let filter: Vec<u16> = "JSON (*.json)\0*.json\0すべてのファイル\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -2683,8 +2698,71 @@ unsafe fn pick_file(parent: HWND, save: bool, title: &str) -> Option<std::path::
     Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
+const JSON_FILTER: &str = "JSON (*.json)\0*.json\0すべてのファイル\0*.*\0\0";
+const CSV_FILTER: &str = "CSV (*.csv)\0*.csv\0すべてのファイル\0*.*\0\0";
+
+/// 定型文CSV取り込み（グループ,メモ,本文。UTF-8 / Shift_JIS 両対応）。
+/// CLI の templates import と同じ core 処理を使う。
+unsafe fn start_csv_import(parent: HWND) {
+    let Some(path) = pick_file(parent, false, "定型文CSVを取り込む", "", CSV_FILTER) else {
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            flash(parent, "CSVを読み込めませんでした");
+            return;
+        }
+    };
+    let parsed = core_templates::parse_templates_csv(&core_templates::decode_csv_bytes(&bytes));
+    if parsed.rows.is_empty() {
+        flash(parent, "取り込める定型文がありませんでした（グループ,メモ,本文 のCSV）");
+        return;
+    }
+    let result = core_templates::import_templates(
+        &current_storage_items(parent),
+        &parsed.rows,
+        now_ms() as i64,
+    );
+    let (added, updated, skipped) = (result.added, result.updated, parsed.skipped);
+    apply_storage_items(parent, result.items);
+    mark_history_dirty(parent);
+    refilter(parent);
+    set_cursor(parent, 0);
+    let skipped_note = if skipped > 0 {
+        format!("・{skipped}行スキップ")
+    } else {
+        String::new()
+    };
+    flash(parent, &format!("CSV取り込み: 追加{added}件・更新{updated}件{skipped_note}"));
+}
+
+/// 定型文CSV書き出し。Excelで文字化けしないよう BOM 付き UTF-8（Tauri版と同じ）。
+unsafe fn start_csv_export(parent: HWND) {
+    let items = current_storage_items(parent);
+    let count = items.iter().filter(|i| i.pinned && !i.is_image()).count();
+    if count == 0 {
+        flash(parent, "書き出せる定型文がありません");
+        return;
+    }
+    let Some(path) = pick_file(
+        parent,
+        true,
+        "定型文CSVを書き出す",
+        "pita-templates.csv",
+        CSV_FILTER,
+    ) else {
+        return;
+    };
+    let csv = format!("\u{FEFF}{}", core_templates::templates_to_csv(&items));
+    match std::fs::write(&path, csv) {
+        Ok(()) => flash(parent, &format!("定型文{count}件をCSVに書き出しました")),
+        Err(_) => flash(parent, "CSVに書き出せませんでした"),
+    }
+}
+
 unsafe fn start_backup_export(parent: HWND) {
-    if let Some(path) = pick_file(parent, true, "バックアップを書き出す") {
+    if let Some(path) = pick_file(parent, true, "バックアップを書き出す", "pita-backup.json", JSON_FILTER) {
         show_prompt(
             parent,
             PromptAction::ExportBackup(path),
@@ -2694,7 +2772,7 @@ unsafe fn start_backup_export(parent: HWND) {
 }
 
 unsafe fn start_backup_import(parent: HWND) {
-    let Some(path) = pick_file(parent, false, "バックアップを読み込む") else {
+    let Some(path) = pick_file(parent, false, "バックアップを読み込む", "", JSON_FILTER) else {
         return;
     };
     match std::fs::read_to_string(&path) {
@@ -3976,6 +4054,8 @@ unsafe fn create_controls(parent: HWND) -> bool {
     let set_backup_export = create_control(parent, inst, w!("BUTTON"), w!("書き出す"), WS_TABSTOP.0, ID_SET_BACKUP_EXPORT);
     let set_backup_import = create_control(parent, inst, w!("BUTTON"), w!("読み込む"), WS_TABSTOP.0, ID_SET_BACKUP_IMPORT);
     let set_update_check = create_control(parent, inst, w!("BUTTON"), w!("更新確認"), WS_TABSTOP.0, ID_SET_UPDATE_CHECK);
+    let set_csv_import = create_control(parent, inst, w!("BUTTON"), w!("CSV取り込み"), WS_TABSTOP.0, ID_SET_CSV_IMPORT);
+    let set_csv_export = create_control(parent, inst, w!("BUTTON"), w!("CSV書き出し"), WS_TABSTOP.0, ID_SET_CSV_EXPORT);
     app.set_controls = vec![
         app.set_paused,
         app.set_autopaste,
@@ -3997,6 +4077,8 @@ unsafe fn create_controls(parent: HWND) -> bool {
         set_backup_export,
         set_backup_import,
         set_update_check,
+        set_csv_import,
+        set_csv_export,
     ];
 
     if app.edit.0.is_null() || app.list.0.is_null() {
@@ -4190,6 +4272,8 @@ unsafe fn on_command(parent: HWND, id: i32, code: u32) {
         (ID_SET_CLOSE, BN_CLICKED) => set_show_settings(parent, false),
         (ID_SET_BACKUP_EXPORT, BN_CLICKED) => start_backup_export(parent),
         (ID_SET_BACKUP_IMPORT, BN_CLICKED) => start_backup_import(parent),
+        (ID_SET_CSV_IMPORT, BN_CLICKED) => start_csv_import(parent),
+        (ID_SET_CSV_EXPORT, BN_CLICKED) => start_csv_export(parent),
         (ID_SET_UPDATE_CHECK, BN_CLICKED) => {
             if let Some(info) = &(*app_ptr(parent)).update_info {
                 let info = info.clone();

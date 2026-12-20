@@ -74,7 +74,8 @@ double-tap Ctrl to open, type to search, Enter to paste.**
 ## 起動時に自動で立ち上げる
 
 インストールすると既定で自動起動が有効になる（NSIS / MSI とも）。
-ポータブル版・native版も初回起動で有効化される。
+native版インストーラー（`pita-native-setup.exe`）も同じ。
+ポータブル版は初回起動で有効化される。
 不要な場合は設定の「Windows起動時に自動で起動する」をオフにする。
 オフにした選択はアップグレードでも守られる。
 
