@@ -1,0 +1,67 @@
+[package]
+name = "pita-native-win32"
+version = "0.1.0"
+edition = "2021"
+description = "pita Win32 native: raw Win32 (windows-rs) clipboard history shell, sumi/kinari colors"
+license = "MIT OR Apache-2.0"
+
+# windows クレートのみ。既存 pita (src-tauri) と同じ 0.62 系に合わせた。
+# features は実際に使うモジュールだけに絞る (バイナリサイズ・ビルド時間の計測対象)。
+# windows クレートは Linux ではコンパイルできない (windows-future 等) ため
+# Windows ターゲット限定にする。core/保存/バックアップ/更新の純粋部分は
+# Linux でも cargo test --lib で検証できる。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",    # 更新確認 (GitHub Releases API、OSのTLS/プロキシ)
+    "Win32_Security_Cryptography", # DPAPI (CryptProtectData/UnprotectData)
+    "Win32_System_Com",
+    "Win32_System_Console",        # CLI時のAttachConsole            # CoTaskMemFree (SHGetKnownFolderPath の解放)
+    "Win32_System_DataExchange",   # クリップボード監視・読み書き
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",         # GlobalAlloc/Lock (クリップボード受け渡し)
+    "Win32_System_Ole",            # CF_UNICODETEXT / CF_DIB 定数
+    "Win32_System_Registry",       # 自動起動 (Runキー) とシェル設定
+    "Win32_System_SystemInformation", # GetTickCount64 (Ctrl2回押し)
+    "Win32_System_SystemServices", # SS_* 定数がここにある (windows-rs の配置の都合)
+    "Win32_System_Threading",      # 単一起動ミューテックス・コピー元プロセス名
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",              # トレイ (Shell_NotifyIconW)
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dependencies]
+# --- core (src/core/, TS版 src/lib の移植) 用の依存。担当Aが追加 ---
+# regex: 除外判定の既知トークン形式とユーザー除外パターン (JS RegExp の代替)
+regex = "1"
+# serde/serde_json: 設定JSON (ホットキー・アプリ除外・ヒント) の復元と、
+# HistoryItem 等の保存形式を TS 版と互換に保つため
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# unicode-normalization: 検索の NFKC 正規化 (String.prototype.normalize('NFKC') の代替)
+unicode-normalization = "0.1"
+# encoding_rs: 定型文CSVの Shift_JIS 復号 (TextDecoder('shift_jis') と同じ WHATWG 仕様)
+encoding_rs = "0.8"
+# --- 保存・バックアップ・更新 (src/storage.rs / backup.rs / update.rs) 用。担当Cが追加 ---
+# aes-gcm/pbkdf2/sha2 (RustCrypto): バックアップの AES-256-GCM + PBKDF2-HMAC-SHA256。
+#   現行 WebCrypto 形式と互換。自前実装はせず、BCrypt だと Linux で
+#   相互運用テストができないためクレートを使う (backup.rs 冒頭参照)
+aes-gcm = "0.10"
+pbkdf2 = "0.12"
+sha2 = "0.10"
+# base64: 旧 localStorage envelope とバックアップ形式の base64 表現
+base64 = "0.22"
+# getrandom: バックアップ用 salt/IV の乱数 (Windows では BCryptGenRandom)
+getrandom = "0.3"
+
+# サイズ計測用の release プロファイル。
+# panic=abort は付けない (付けるともう少し小さくなるが、パニック時の挙動が変わるため
+# 試作では既定の unwind のままにして、推定値の前提を README に明記する)。
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
