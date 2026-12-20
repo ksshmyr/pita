@@ -1,26 +1,90 @@
-//! シェル設定の保持とレジストリ保存（HKCU\Software\pita-native-win32）。
+//! 設定の単一ファイル保存（`%APPDATA%\com.ksshmyr.pita\settings.json`）。
 //!
-//! TODO(core接続): 設定の永続化を core が持つなら、ここは core の設定型への
-//! 変換境界になる。現状はシェル単体で再起動後も効くようレジストリへ置く。
-//! 履歴そのものは保存しない（core の DPAPI ファイルが担当）。
+//! 以前はシェル設定がレジストリ（HKCU\Software\pita-native-win32）、
+//! core 側（ホットキー・アプリ除外・ヒント）が未接続の JSON 表現、
+//! CLI の一時停止がサイドカーファイル（cli-state.json）に分かれていた。
+//! ここで単一の `settings.json` に統合する。履歴そのものは保存しない
+//! （storage の DPAPI ファイルが担当）。
 //!
-//! 自動起動は Windows 標準の Run キー（HKCU\...\CurrentVersion\Run）に
-//! `"exe" --autostart` を登録する。現行 Tauri 版の autostart プラグインと
-//! 同じ引数規約で、自動起動時はウィンドウを出さず常駐だけする。
+//! # ファイル形式（version 1）
+//!
+//! ```json
+//! {
+//!   "version": 1,
+//!   "paused": false,
+//!   "autoPaste": true,
+//!   "displayPosition": "cursor",
+//!   "hotkey": { "summon": "ctrl+shift+KeyV", "doubleCtrlEnabled": true,
+//!               "doubleCtrlIntervalMs": 400 },
+//!   "exclude": { "patternMode": "plain", "patterns": ["..."],
+//!                "appRules": [{ "id": "shell-0", "kind": "app",
+//!                               "pattern": "KeePass.exe" }] },
+//!   "sortMode": "recent",
+//!   "hints": { "seen": ["first"], "useCount": 0 }
+//! }
+//! ```
+//!
+//! - `hotkey` は core::hotkey::HotkeySettings と同一形（正規形文字列）。
+//!   読み書きとも core の検証・丸め（normalize_hotkey /
+//!   clamp_double_ctrl_interval）を通す。
+//! - `exclude.appRules` は core::app_exclude::AppExcludeRule と同一形。
+//!   シェル側の複数行テキスト（`app:KeePass.exe` / `title:銀行`）とは
+//!   [`parse_app_exclude_text`] / [`format_app_exclude_text`] で相互変換する。
+//! - `hints.seen` は core::hint の既読文脈（"first"/"fifo"/"snippets"）。
+//!   `useCount` は初回ヒントの使用回数上限（FIRST_HINT_USE_LIMIT）判定用。
+//! - `paused` が GUI と CLI の pause/resume で共有する唯一の真実。
+//!   常駐 GUI は設定ファイルを定期再読込して CLI の変更を取り込む。
+//!
+//! # 読み込みの規則
+//!
+//! - 壊れた項目だけ既定値へ倒し、読める項目は活かす（core と同じ方針）。
+//!   ファイル全体が JSON として壊れている場合は上書きせず、
+//!   レジストリ移行値（あれば）か既定値で起動する。
+//! - ファイルが無い場合だけ旧レジストリ設定を読み、あれば
+//!   settings.json へ書き出して移行する（レジストリは消さない。
+//!   旧バイナリへ戻したときの保険。ただし settings.json がある限り
+//!   レジストリは読まれないので、移行後に旧版で変えた設定は戻らない）。
+//! - 保存は一時ファイル + rename の原子置換。既存ファイルの未知キー
+//!   （将来の項目・他ツールが書いた項目）は保存時に保持する。
+//!   既存ファイルが壊れている場合は `settings.json.corrupt.bak` へ
+//!   退避してから書く（退避に失敗したら書かない）。
+//!
+//! # 自動起動
+//!
+//! Windows 標準の Run キー（HKCU\...\CurrentVersion\Run）に
+//! `"exe" --autostart` を登録する。これは OS の仕組みなので
+//! settings.json には入れない。現行 Tauri 版と同じ引数規約で、
+//! 自動起動時はウィンドウを出さず常駐だけする。
+//!
+//! # モジュール配置について
+//!
+//! lib 側モジュール（`crate::settings`）として GUI・CLI の両方から使う。
+//! Windows 依存部分は `cfg(windows)` に閉じ、純粋部分（JSON 変換・
+//! ファイル入出力）は Linux でもコンパイル・テストできる。
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-use windows::Win32::System::Registry::{
-    RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use crate::core::app_exclude::{AppExcludeKind, AppExcludeRule};
+use crate::core::exclude::PatternMode;
+use crate::core::hint::{self, HintContext};
+use crate::core::hotkey as core_hotkey;
+use crate::storage;
 
 pub const AUTOSTART_ARG: &str = "--autostart";
 
-const SETTINGS_KEY: PCWSTR = w!("Software\\pita-native-win32");
-const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("pita");
+/// 設定ファイル名。置き場所は履歴と同じ `%APPDATA%\com.ksshmyr.pita\`。
+pub const SETTINGS_FILE_NAME: &str = "settings.json";
+pub const SETTINGS_VERSION: u64 = 1;
+
+// RegisterHotKey の HOT_KEY_MODIFIERS ビット（ALT=1, CTRL=2, SHIFT=4, WIN=8）
+const MOD_ALT: u32 = 0x0001;
+const MOD_CTRL: u32 = 0x0002;
+const MOD_SHIFT: u32 = 0x0004;
+const MOD_WIN: u32 = 0x0008;
+const MOD_ALL: u32 = MOD_ALT | MOD_CTRL | MOD_SHIFT | MOD_WIN;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DisplayPosition {
@@ -44,11 +108,20 @@ impl DisplayPosition {
             DisplayPosition::Previous => DisplayPosition::Cursor,
         }
     }
-    fn to_dword(self) -> u32 {
+    /// settings.json での表現。
+    pub fn as_str(self) -> &'static str {
         match self {
-            DisplayPosition::Cursor => 0,
-            DisplayPosition::Center => 1,
-            DisplayPosition::Previous => 2,
+            DisplayPosition::Cursor => "cursor",
+            DisplayPosition::Center => "center",
+            DisplayPosition::Previous => "previous",
+        }
+    }
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "cursor" => Some(DisplayPosition::Cursor),
+            "center" => Some(DisplayPosition::Center),
+            "previous" => Some(DisplayPosition::Previous),
+            _ => None,
         }
     }
     fn from_dword(v: u32) -> Self {
@@ -71,8 +144,8 @@ pub struct SummonHotkey {
 impl Default for SummonHotkey {
     fn default() -> Self {
         Self {
-            mods: 0x0002 | 0x0004, // CTRL | SHIFT
-            vk: 0x56,              // V
+            mods: MOD_CTRL | MOD_SHIFT,
+            vk: 0x56, // V
         }
     }
 }
@@ -80,16 +153,16 @@ impl Default for SummonHotkey {
 impl SummonHotkey {
     pub fn label(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
-        if self.mods & 0x0002 != 0 {
+        if self.mods & MOD_CTRL != 0 {
             parts.push("Ctrl");
         }
-        if self.mods & 0x0001 != 0 {
+        if self.mods & MOD_ALT != 0 {
             parts.push("Alt");
         }
-        if self.mods & 0x0004 != 0 {
+        if self.mods & MOD_SHIFT != 0 {
             parts.push("Shift");
         }
-        if self.mods & 0x0008 != 0 {
+        if self.mods & MOD_WIN != 0 {
             parts.push("Win");
         }
         let key = vk_label(self.vk);
@@ -108,41 +181,175 @@ impl SummonHotkey {
             return Err("このキーは呼び出しキーに使えません");
         }
         // 内部キー: Ctrl+Shift+X/F/L/Z, Ctrl+V/,/P/Space/Z
-        let ctrl_shift = 0x0002 | 0x0004;
+        let ctrl_shift = MOD_CTRL | MOD_SHIFT;
         let reserved = (self.mods == ctrl_shift && matches!(self.vk, 0x58 | 0x46 | 0x4C | 0x5A))
-            || (self.mods == 0x0002 && matches!(self.vk, 0x56 | 0xBC | 0x50 | 0x20 | 0x5A));
+            || (self.mods == MOD_CTRL && matches!(self.vk, 0x56 | 0xBC | 0x50 | 0x20 | 0x5A));
         if reserved {
             return Err("pita内部で使っているキーのため、呼び出しキーにできません");
         }
-        let count = [0x0002u32, 0x0001, 0x0004, 0x0008]
+        let count = [MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_WIN]
             .iter()
             .filter(|m| self.mods & **m != 0)
             .count();
         let is_fkey = (0x70..=0x7B).contains(&self.vk); // F1..F12
-        let single_non_shift = count == 1 && self.mods & 0x0004 == 0;
+        let single_non_shift = count == 1 && self.mods & MOD_SHIFT == 0;
         if count < 2 && !(single_non_shift && is_fkey) {
             return Err("修飾キーを2つ以上組み合わせてください（F1〜F12 のときだけ1つでも可）");
         }
         Ok(())
     }
+
+    /// core の正規形（例: "ctrl+shift+KeyV"）へ変換する。
+    /// 検証に通らない組み合わせ・未知の修飾ビット・許可外 VK は None。
+    ///
+    /// 注意: 記号キーの VK（VK_OEM_*）と物理キー位置（code 名）の対応は
+    /// US 配列基準。シェルの登録は VK のままなので動作は変わらないが、
+    /// Tauri 版が保存した code 名を日本語配列で読むと、記号キーだけ
+    /// 位置がずれる可能性がある（文字・数字・Fキー等は一致する）。
+    pub fn to_core_string(&self) -> Option<String> {
+        if self.mods & !MOD_ALL != 0 {
+            return None;
+        }
+        let code = vk_to_code(self.vk)?;
+        let mut parts: Vec<&str> = Vec::new();
+        if self.mods & MOD_CTRL != 0 {
+            parts.push("ctrl");
+        }
+        if self.mods & MOD_ALT != 0 {
+            parts.push("alt");
+        }
+        if self.mods & MOD_SHIFT != 0 {
+            parts.push("shift");
+        }
+        if self.mods & MOD_WIN != 0 {
+            parts.push("super");
+        }
+        parts.push(code);
+        core_hotkey::normalize_hotkey(&parts.join("+")).ok()
+    }
+
+    /// core の正規形（表記ゆれも可）から変換する。検証に通らなければ None。
+    pub fn from_core_str(value: &str) -> Option<Self> {
+        let normalized = core_hotkey::normalize_hotkey(value).ok()?;
+        let mut mods = 0u32;
+        let mut vk = None;
+        for token in normalized.split('+') {
+            match token {
+                "ctrl" => mods |= MOD_CTRL,
+                "alt" => mods |= MOD_ALT,
+                "shift" => mods |= MOD_SHIFT,
+                "super" => mods |= MOD_WIN,
+                code => vk = code_to_vk(code),
+            }
+        }
+        let candidate = SummonHotkey { mods, vk: vk? };
+        candidate.validate().ok()?;
+        Some(candidate)
+    }
 }
 
 fn vk_allowed(vk: u32) -> bool {
-    matches!(vk,
-        0x41..=0x5A          // A-Z
-        | 0x30..=0x39        // 0-9
-        | 0x70..=0x7B        // F1-F12
-        | 0x20               // Space
-        | 0xBC | 0xBE | 0xBF // , . /
-        | 0xBA | 0xDE        // ; '
-        | 0xDB | 0xDD        // [ ]
-        | 0xBD | 0xBB        // - =
-        | 0xDC | 0xC0        // \ `
-        | 0x25..=0x28        // 矢印
-        | 0x24 | 0x23        // Home End
-        | 0x21 | 0x22        // PageUp PageDown
-        | 0x2D | 0x2E        // Insert Delete
-    )
+    vk_to_code(vk).is_some()
+}
+
+/// VK コード → 物理キー位置（KeyboardEvent.code）名。許可リストそのもの。
+fn vk_to_code(vk: u32) -> Option<&'static str> {
+    // A-Z / 0-9 / F1-F12 は名前を静的に引くため表で持つ
+    const LETTERS: [&str; 26] = [
+        "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK",
+        "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV",
+        "KeyW", "KeyX", "KeyY", "KeyZ",
+    ];
+    const DIGITS: [&str; 10] = [
+        "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
+        "Digit9",
+    ];
+    const FKEYS: [&str; 12] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ];
+    Some(match vk {
+        0x41..=0x5A => LETTERS[(vk - 0x41) as usize],
+        0x30..=0x39 => DIGITS[(vk - 0x30) as usize],
+        0x70..=0x7B => FKEYS[(vk - 0x70) as usize],
+        0x20 => "Space",
+        0xBC => "Comma",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xBA => "Semicolon",
+        0xDE => "Quote",
+        0xDB => "BracketLeft",
+        0xDD => "BracketRight",
+        0xBD => "Minus",
+        0xBB => "Equal",
+        0xDC => "Backslash",
+        0xC0 => "Backquote",
+        0x25 => "ArrowLeft",
+        0x26 => "ArrowUp",
+        0x27 => "ArrowRight",
+        0x28 => "ArrowDown",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        _ => return None,
+    })
+}
+
+fn code_to_vk(code: &str) -> Option<u32> {
+    if let Some(rest) = code.strip_prefix("Key") {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            if c.is_ascii_uppercase() {
+                return Some(c as u32);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = code.strip_prefix("Digit") {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            if c.is_ascii_digit() {
+                return Some(c as u32);
+            }
+        }
+        return None;
+    }
+    if let Some(n) = code
+        .strip_prefix('F')
+        .and_then(|rest| rest.parse::<u32>().ok())
+    {
+        if (1..=12).contains(&n) {
+            return Some(0x70 + n - 1);
+        }
+        return None;
+    }
+    Some(match code {
+        "Space" => 0x20,
+        "Comma" => 0xBC,
+        "Period" => 0xBE,
+        "Slash" => 0xBF,
+        "Semicolon" => 0xBA,
+        "Quote" => 0xDE,
+        "BracketLeft" => 0xDB,
+        "BracketRight" => 0xDD,
+        "Minus" => 0xBD,
+        "Equal" => 0xBB,
+        "Backslash" => 0xDC,
+        "Backquote" => 0xC0,
+        "ArrowLeft" => 0x25,
+        "ArrowUp" => 0x26,
+        "ArrowRight" => 0x27,
+        "ArrowDown" => 0x28,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "Insert" => 0x2D,
+        "Delete" => 0x2E,
+        _ => return None,
+    })
 }
 
 pub fn vk_label(vk: u32) -> String {
@@ -176,7 +383,7 @@ pub fn vk_label(vk: u32) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub paused: bool,
     pub auto_paste: bool,
@@ -192,6 +399,10 @@ pub struct Settings {
     /// 除外するアプリ/ウィンドウ（1行1つ、`app:KeePass.exe` / `title:銀行`）。
     pub app_exclude_rules: String,
     pub sort_mode_dword: u32,
+    /// 既読のヒント文脈（core::hint）。settings.json の `hints.seen`。
+    pub seen_hints: HashSet<HintContext>,
+    /// 呼び出し回数。初回ヒントの使用回数上限判定用（`hints.useCount`）。
+    pub hint_use_count: u32,
 }
 
 impl Default for Settings {
@@ -207,224 +418,991 @@ impl Default for Settings {
             exclude_patterns: String::new(),
             app_exclude_rules: String::new(),
             sort_mode_dword: 0,
+            seen_hints: HashSet::new(),
+            hint_use_count: 0,
         }
-    }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn read_dword(name: PCWSTR) -> Option<u32> {
-    let mut value: u32 = 0;
-    let mut size = 4u32;
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS_KEY,
-            name,
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
-            Some(&mut size),
-        )
-    };
-    if err == ERROR_SUCCESS {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-fn read_string(name: PCWSTR) -> Option<String> {
-    let mut size = 0u32;
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS_KEY,
-            name,
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut size),
-        )
-    };
-    if err != ERROR_SUCCESS || size < 2 {
-        return None;
-    }
-    let mut buf = vec![0u16; (size as usize / 2) + 1];
-    let mut size2 = (buf.len() * 2) as u32;
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS_KEY,
-            name,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            Some(&mut size2),
-        )
-    };
-    if err != ERROR_SUCCESS {
-        return None;
-    }
-    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
-}
-
-struct KeyGuard(HKEY);
-impl Drop for KeyGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::System::Registry::RegCloseKey(self.0);
-        }
-    }
-}
-
-fn open_key(subkey: PCWSTR) -> Option<KeyGuard> {
-    let mut key = HKEY::default();
-    let err = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey,
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-    };
-    if err == ERROR_SUCCESS {
-        Some(KeyGuard(key))
-    } else {
-        None
-    }
-}
-
-fn write_dword(key: HKEY, name: PCWSTR, value: u32) {
-    unsafe {
-        let _ = RegSetValueExW(key, name, None, REG_DWORD, Some(&value.to_le_bytes()));
-    }
-}
-
-fn write_string(key: HKEY, name: PCWSTR, value: &str) {
-    let units = wide(value);
-    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-    unsafe {
-        let _ = RegSetValueExW(key, name, None, REG_SZ, Some(&bytes));
     }
 }
 
 impl Settings {
-    pub fn load() -> Self {
+    // ---- core 表現への変換 ----
+
+    /// core::hotkey::HotkeySettings 形。検証に通らない summon と
+    /// 範囲外の間隔は core の規則で既定値・丸めへ倒す。
+    pub fn hotkey_settings(&self) -> core_hotkey::HotkeySettings {
+        let summon = self
+            .summon
+            .to_core_string()
+            .unwrap_or_else(|| core_hotkey::HotkeySettings::default().summon);
+        core_hotkey::HotkeySettings {
+            summon,
+            double_ctrl_enabled: self.double_ctrl_enabled,
+            double_ctrl_interval_ms: core_hotkey::clamp_double_ctrl_interval(
+                self.double_ctrl_interval_ms as f64,
+            ),
+        }
+    }
+
+    pub fn pattern_mode(&self) -> PatternMode {
+        if self.pattern_plain {
+            PatternMode::Plain
+        } else {
+            PatternMode::Regex
+        }
+    }
+
+    /// 除外文字列パターンの一覧（複数行テキストの各行。空行もそのまま）。
+    pub fn exclude_pattern_list(&self) -> Vec<String> {
+        self.exclude_patterns.lines().map(str::to_string).collect()
+    }
+
+    /// アプリ除外ルールの一覧（core::app_exclude 形）。
+    pub fn app_exclude_rule_list(&self) -> Vec<AppExcludeRule> {
+        parse_app_exclude_text(&self.app_exclude_rules)
+    }
+
+    pub fn mark_hint_seen(&mut self, context: HintContext) {
+        self.seen_hints = hint::mark_hint_seen(&self.seen_hints, context);
+    }
+
+    pub fn should_show_hint(&self, context: HintContext) -> bool {
+        hint::should_show_hint(context, &self.seen_hints, self.hint_use_count)
+    }
+
+    // ---- JSON 変換（純粋部分） ----
+
+    pub fn to_json_value(&self) -> Value {
+        let hotkey = self.hotkey_settings();
+        let seen: Vec<&str> = hint::HINT_CONTEXTS
+            .iter()
+            .filter(|context| self.seen_hints.contains(context))
+            .map(|context| context.as_str())
+            .collect();
+        json!({
+            "version": SETTINGS_VERSION,
+            "paused": self.paused,
+            "autoPaste": self.auto_paste,
+            "displayPosition": self.display_position.as_str(),
+            "hotkey": {
+                "summon": hotkey.summon,
+                "doubleCtrlEnabled": hotkey.double_ctrl_enabled,
+                "doubleCtrlIntervalMs": hotkey.double_ctrl_interval_ms,
+            },
+            "exclude": {
+                "patternMode": if self.pattern_plain { "plain" } else { "regex" },
+                "patterns": self.exclude_pattern_list(),
+                "appRules": self.app_exclude_rule_list(),
+            },
+            "sortMode": sort_mode_str(self.sort_mode_dword),
+            "hints": {
+                "seen": seen,
+                "useCount": self.hint_use_count,
+            },
+        })
+    }
+
+    pub fn to_json_string(&self) -> String {
+        // 人が開いて直せるよう整形する。Value の構築は常に成功する
+        serde_json::to_string_pretty(&self.to_json_value()).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// JSON 文字列から読む。全体が壊れている・オブジェクトでない場合だけ Err。
+    /// 項目単位の壊れは既定値へ倒す。
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|e| format!("設定JSONを読めません: {e}"))?;
+        if !value.is_object() {
+            return Err("設定JSONがオブジェクトではありません".to_string());
+        }
+        Ok(Self::from_json_value(&value))
+    }
+
+    pub fn from_json_value(value: &Value) -> Self {
         let mut s = Settings::default();
-        if let Some(v) = read_dword(w!("Paused")) {
-            s.paused = v != 0;
+        let Some(record) = value.as_object() else {
+            return s;
+        };
+        if let Some(v) = record.get("paused").and_then(Value::as_bool) {
+            s.paused = v;
         }
-        if let Some(v) = read_dword(w!("AutoPaste")) {
-            s.auto_paste = v != 0;
+        if let Some(v) = record.get("autoPaste").and_then(Value::as_bool) {
+            s.auto_paste = v;
         }
-        if let Some(v) = read_dword(w!("DisplayPosition")) {
-            s.display_position = DisplayPosition::from_dword(v);
+        match record.get("displayPosition") {
+            Some(Value::String(v)) => {
+                if let Some(position) = DisplayPosition::from_str(v) {
+                    s.display_position = position;
+                }
+            }
+            // 旧レジストリの DWORD 表現も受ける（手移行・手編集の保険）
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_u64() {
+                    s.display_position = DisplayPosition::from_dword(v.min(u32::MAX as u64) as u32);
+                }
+            }
+            _ => {}
         }
-        if let Some(v) = read_dword(w!("DoubleCtrlEnabled")) {
-            s.double_ctrl_enabled = v != 0;
+
+        // hotkey: core 形オブジェクト / core の保存文字列 / 平置きキーの順で受ける
+        let hotkey_raw: Option<String> = match record.get("hotkey") {
+            Some(Value::Object(_)) => record.get("hotkey").map(Value::to_string),
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => {
+                if record.contains_key("summon")
+                    || record.contains_key("doubleCtrlEnabled")
+                    || record.contains_key("doubleCtrlIntervalMs")
+                {
+                    Some(
+                        json!({
+                            "summon": record.get("summon").cloned().unwrap_or(Value::Null),
+                            "doubleCtrlEnabled": record.get("doubleCtrlEnabled").cloned().unwrap_or(Value::Null),
+                            "doubleCtrlIntervalMs": record.get("doubleCtrlIntervalMs").cloned().unwrap_or(Value::Null),
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(raw) = hotkey_raw {
+            let parsed = core_hotkey::parse_hotkey_settings(Some(&raw));
+            if let Some(summon) = SummonHotkey::from_core_str(&parsed.summon) {
+                s.summon = summon;
+            }
+            s.double_ctrl_enabled = parsed.double_ctrl_enabled;
+            s.double_ctrl_interval_ms = parsed.double_ctrl_interval_ms as u64;
         }
-        if let Some(v) = read_dword(w!("DoubleCtrlIntervalMs")) {
-            s.double_ctrl_interval_ms = (v as u64).clamp(150, 1000);
-        }
-        if let (Some(mods), Some(vk)) = (read_dword(w!("SummonMods")), read_dword(w!("SummonVk")))
-        {
-            let candidate = SummonHotkey { mods, vk };
-            if candidate.validate().is_ok() {
-                s.summon = candidate;
+
+        // exclude: ネスト形を正とし、平置きの旧キー名も受ける
+        let exclude = record.get("exclude").and_then(Value::as_object);
+        let pick = |key: &str| exclude.and_then(|e| e.get(key)).or_else(|| record.get(key));
+        match pick("patternMode").and_then(Value::as_str) {
+            Some("plain") => s.pattern_plain = true,
+            Some("regex") => s.pattern_plain = false,
+            _ => {
+                if let Some(v) = pick("patternPlain").and_then(Value::as_bool) {
+                    s.pattern_plain = v;
+                }
             }
         }
-        if let Some(v) = read_dword(w!("PatternPlain")) {
-            s.pattern_plain = v != 0;
+        match pick("patterns").or_else(|| record.get("excludePatterns")) {
+            Some(Value::Array(items)) => {
+                let lines: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                s.exclude_patterns = lines.join("\n");
+            }
+            Some(Value::String(text)) => s.exclude_patterns = text.clone(),
+            _ => {}
         }
-        if let Some(v) = read_string(w!("ExcludePatterns")) {
-            s.exclude_patterns = v;
+        match pick("appRules").or_else(|| record.get("appExcludeRules")) {
+            Some(Value::Array(_)) => {
+                // 検証・上限・id 補完は core に任せる
+                let raw = pick("appRules").map(Value::to_string);
+                let rules =
+                    crate::core::app_exclude::parse_app_exclude_rules(raw.as_deref());
+                s.app_exclude_rules = format_app_exclude_text(&rules);
+            }
+            Some(Value::String(text)) => s.app_exclude_rules = text.clone(),
+            _ => {}
         }
-        if let Some(v) = read_string(w!("AppExcludeRules")) {
-            s.app_exclude_rules = v;
+
+        match record.get("sortMode") {
+            Some(Value::String(v)) => {
+                if let Some(dword) = sort_mode_dword(v) {
+                    s.sort_mode_dword = dword;
+                }
+            }
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_u64() {
+                    s.sort_mode_dword = v.min(2) as u32;
+                }
+            }
+            _ => {}
         }
-        if let Some(v) = read_dword(w!("SortMode")) {
-            s.sort_mode_dword = v.min(2);
+
+        // hints: {seen, useCount} / 配列そのもの / seenHints 平置きを受ける
+        let hints = record.get("hints");
+        let seen_raw: Option<String> = match hints {
+            Some(Value::Object(obj)) => obj.get("seen").map(Value::to_string),
+            Some(Value::Array(_)) => hints.map(Value::to_string),
+            _ => record.get("seenHints").map(Value::to_string),
+        };
+        let legacy_first_done = record
+            .get("hintFirstDone")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        s.seen_hints = hint::parse_seen_hints(seen_raw.as_deref(), legacy_first_done);
+        if let Some(count) = hints
+            .and_then(|h| h.get("useCount"))
+            .or_else(|| record.get("hintUseCount"))
+            .and_then(Value::as_u64)
+        {
+            s.hint_use_count = count.min(u32::MAX as u64) as u32;
         }
         s
     }
 
-    pub fn save(&self) {
-        let Some(key) = open_key(SETTINGS_KEY) else {
-            return;
+    // ---- ファイル入出力 ----
+
+    /// 既定の場所から読む。ファイルが無ければ旧レジストリから移行する。
+    /// 失敗しても既定値で返す（起動を止めない。従来の load と同じ契約）。
+    pub fn load() -> Self {
+        let Ok(path) = settings_file_path() else {
+            return load_from_registry().unwrap_or_default();
         };
-        write_dword(key.0, w!("Paused"), self.paused as u32);
-        write_dword(key.0, w!("AutoPaste"), self.auto_paste as u32);
-        write_dword(
-            key.0,
-            w!("DisplayPosition"),
-            self.display_position.to_dword(),
-        );
-        write_dword(
-            key.0,
-            w!("DoubleCtrlEnabled"),
-            self.double_ctrl_enabled as u32,
-        );
-        write_dword(
-            key.0,
-            w!("DoubleCtrlIntervalMs"),
-            self.double_ctrl_interval_ms.clamp(150, 1000) as u32,
-        );
-        write_dword(key.0, w!("SummonMods"), self.summon.mods);
-        write_dword(key.0, w!("SummonVk"), self.summon.vk);
-        write_dword(key.0, w!("PatternPlain"), self.pattern_plain as u32);
-        write_string(key.0, w!("ExcludePatterns"), &self.exclude_patterns);
-        write_string(key.0, w!("AppExcludeRules"), &self.app_exclude_rules);
-        write_dword(key.0, w!("SortMode"), self.sort_mode_dword);
+        match try_load_from(&path) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => match load_from_registry() {
+                Some(migrated) => {
+                    // 移行を確定させる。書けなくても今回の起動は移行値で進む
+                    let _ = migrated.save_to(&path);
+                    migrated
+                }
+                None => Settings::default(),
+            },
+            // 壊れている・読めない: 上書きせず、移行値か既定値で起動する
+            Err(_) => load_from_registry().unwrap_or_default(),
+        }
+    }
+
+    /// 指定ファイルだけから読む（レジストリ移行なし）。無ければ・壊れていれば既定値。
+    pub fn load_from(path: &Path) -> Self {
+        try_load_from(path).ok().flatten().unwrap_or_default()
+    }
+
+    /// 既定の場所へ保存する。失敗しても黙る（従来の save と同じ契約）。
+    /// 成否が要る場合は [`Settings::try_save`] を使う。
+    pub fn save(&self) {
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> Result<(), String> {
+        self.save_to(&settings_file_path()?)
+    }
+
+    /// 指定ファイルへ保存する。既存ファイルの未知キーは保持し、
+    /// 壊れた既存ファイルは `.corrupt.bak` へ退避してから書く。
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let mut merged = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(existing)) => existing,
+                _ => {
+                    backup_corrupt(path)?;
+                    Map::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(e) => return Err(format!("既存の設定を読めません: {e}")),
+        };
+        let Value::Object(known) = self.to_json_value() else {
+            unreachable!("to_json_value は常にオブジェクト");
+        };
+        for (key, value) in known {
+            // hotkey / exclude / hints の中の未知キーも残す
+            let merged_value = match (merged.get(&key), &value) {
+                (Some(Value::Object(existing)), Value::Object(new)) => {
+                    let mut object = existing.clone();
+                    for (nested_key, nested_value) in new {
+                        object.insert(nested_key.clone(), nested_value.clone());
+                    }
+                    Value::Object(object)
+                }
+                _ => value,
+            };
+            merged.insert(key, merged_value);
+        }
+        let body = serde_json::to_string_pretty(&Value::Object(merged))
+            .map_err(|e| format!("設定JSONを作れません: {e}"))?;
+        atomic_write(path, format!("{body}\n").as_bytes())
     }
 }
 
-fn exe_path() -> Option<String> {
-    let mut buf = vec![0u16; 1024];
-    let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
-    if len == 0 || len >= buf.len() {
-        return None;
+fn sort_mode_str(dword: u32) -> &'static str {
+    match dword {
+        1 => "frequent",
+        2 => "snippets",
+        _ => "recent",
     }
-    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+fn sort_mode_dword(value: &str) -> Option<u32> {
+    match value {
+        "recent" => Some(0),
+        "frequent" => Some(1),
+        "snippets" => Some(2),
+        _ => None,
+    }
+}
+
+/// シェルの複数行テキスト（`app:KeePass.exe` / `title:銀行`、接頭辞なしは app）
+/// を core のルール一覧へ変換する。main.rs のインライン解析と同一規則。
+pub fn parse_app_exclude_text(text: &str) -> Vec<AppExcludeRule> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .enumerate()
+        .map(|(i, line)| {
+            let (kind, pattern) = match line.split_once(':') {
+                Some(("title", p)) => (AppExcludeKind::Title, p.trim()),
+                Some(("app", p)) => (AppExcludeKind::App, p.trim()),
+                _ => (AppExcludeKind::App, line),
+            };
+            AppExcludeRule {
+                id: format!("shell-{i}"),
+                kind,
+                pattern: pattern.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// core のルール一覧をシェルの複数行テキストへ戻す（常に接頭辞付き）。
+/// パターンに改行が含まれる場合は行が割れる（テキスト表現の限界）。
+pub fn format_app_exclude_text(rules: &[AppExcludeRule]) -> String {
+    rules
+        .iter()
+        .map(|rule| {
+            let kind = match rule.kind {
+                AppExcludeKind::App => "app",
+                AppExcludeKind::Title => "title",
+            };
+            format!("{kind}:{}", rule.pattern)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `%APPDATA%\com.ksshmyr.pita\settings.json`（履歴ファイルと同じフォルダ）。
+pub fn settings_file_path() -> Result<PathBuf, String> {
+    Ok(storage::app_data_dir()?.join(SETTINGS_FILE_NAME))
+}
+
+/// ファイルから読む。無い場合は Ok(None)、壊れている・読めない場合は Err
+/// （「未保存」と誤認して上書きしないため、呼び出し側で区別できるようにする）。
+pub fn try_load_from(path: &Path) -> Result<Option<Settings>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Settings::from_json_str(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("設定ファイルを読めません: {e}")),
+    }
+}
+
+fn backup_corrupt(path: &Path) -> Result<(), String> {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".corrupt.bak");
+    std::fs::copy(path, PathBuf::from(backup))
+        .map(|_| ())
+        .map_err(|e| format!("壊れた設定ファイルを退避できません: {e}"))
+}
+
+/// 一時ファイルへ書いて rename で原子的に置換する（storage::atomic_write と同方針。
+/// あちらは一時ファイル名が history 用の `.dpapi.tmp` 固定のため、ここでは
+/// `<ファイル名>.tmp` にする）。
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let write_tmp = || -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    if let Err(error) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    std::fs::rename(&tmp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        error.to_string()
+    })
+}
+
+// ---- 旧レジストリ設定の移行読み取り（Windows のみ） ----
+
+/// 旧レジストリ設定（HKCU\Software\pita-native-win32）があれば読む。
+/// 1項目も無ければ None。非 Windows では常に None。
+#[cfg(windows)]
+pub fn load_from_registry() -> Option<Settings> {
+    use windows::core::w;
+    let mut s = Settings::default();
+    let mut found = false;
+    if let Some(v) = registry::read_dword(w!("Paused")) {
+        s.paused = v != 0;
+        found = true;
+    }
+    if let Some(v) = registry::read_dword(w!("AutoPaste")) {
+        s.auto_paste = v != 0;
+        found = true;
+    }
+    if let Some(v) = registry::read_dword(w!("DisplayPosition")) {
+        s.display_position = DisplayPosition::from_dword(v);
+        found = true;
+    }
+    if let Some(v) = registry::read_dword(w!("DoubleCtrlEnabled")) {
+        s.double_ctrl_enabled = v != 0;
+        found = true;
+    }
+    if let Some(v) = registry::read_dword(w!("DoubleCtrlIntervalMs")) {
+        // core の丸め（150〜1000・50刻み）に寄せる。旧値は最大で25msずれる
+        s.double_ctrl_interval_ms = core_hotkey::clamp_double_ctrl_interval(v as f64) as u64;
+        found = true;
+    }
+    if let (Some(mods), Some(vk)) = (
+        registry::read_dword(w!("SummonMods")),
+        registry::read_dword(w!("SummonVk")),
+    ) {
+        let candidate = SummonHotkey { mods, vk };
+        if candidate.validate().is_ok() {
+            s.summon = candidate;
+        }
+        found = true;
+    }
+    if let Some(v) = registry::read_dword(w!("PatternPlain")) {
+        s.pattern_plain = v != 0;
+        found = true;
+    }
+    if let Some(v) = registry::read_string(w!("ExcludePatterns")) {
+        s.exclude_patterns = v;
+        found = true;
+    }
+    if let Some(v) = registry::read_string(w!("AppExcludeRules")) {
+        s.app_exclude_rules = v;
+        found = true;
+    }
+    if let Some(v) = registry::read_dword(w!("SortMode")) {
+        s.sort_mode_dword = v.min(2);
+        found = true;
+    }
+    found.then_some(s)
+}
+
+#[cfg(not(windows))]
+pub fn load_from_registry() -> Option<Settings> {
+    None
+}
+
+// ---- 自動起動（Run キー） ----
+
+#[cfg(windows)]
 pub fn autostart_enabled() -> bool {
-    let mut size = 0u32;
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            RUN_VALUE,
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut size),
-        )
-    };
-    err == ERROR_SUCCESS && size > 2
+    registry::autostart_enabled()
 }
 
+#[cfg(not(windows))]
+pub fn autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> bool {
-    let Some(key) = open_key(RUN_KEY) else {
-        return false;
+    registry::set_autostart(enabled)
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(_enabled: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod registry {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows::Win32::System::Registry::{
+        RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
-    if enabled {
-        let Some(path) = exe_path() else {
+
+    const SETTINGS_KEY: PCWSTR = w!("Software\\pita-native-win32");
+    const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    const RUN_VALUE: PCWSTR = w!("pita");
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn read_dword(name: PCWSTR) -> Option<u32> {
+        let mut value: u32 = 0;
+        let mut size = 4u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        if err == ERROR_SUCCESS {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub fn read_string(name: PCWSTR) -> Option<String> {
+        let mut size = 0u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                name,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if err != ERROR_SUCCESS || size < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize / 2) + 1];
+        let mut size2 = (buf.len() * 2) as u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut size2),
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn open_key(subkey: PCWSTR) -> Option<KeyGuard> {
+        let mut key = HKEY::default();
+        let err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if err == ERROR_SUCCESS {
+            Some(KeyGuard(key))
+        } else {
+            None
+        }
+    }
+
+    fn write_string(key: HKEY, name: PCWSTR, value: &str) {
+        let units = wide(value);
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        unsafe {
+            let _ = RegSetValueExW(key, name, None, REG_SZ, Some(&bytes));
+        }
+    }
+
+    fn exe_path() -> Option<String> {
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    pub fn autostart_enabled() -> bool {
+        let mut size = 0u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                RUN_VALUE,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        err == ERROR_SUCCESS && size > 2
+    }
+
+    pub fn set_autostart(enabled: bool) -> bool {
+        let Some(key) = open_key(RUN_KEY) else {
             return false;
         };
-        let command = format!("\"{path}\" {AUTOSTART_ARG}");
-        write_string(key.0, RUN_VALUE, &command);
-        autostart_enabled()
-    } else {
-        let err = unsafe { RegDeleteValueW(key.0, RUN_VALUE) };
-        err == ERROR_SUCCESS || !autostart_enabled()
+        if enabled {
+            let Some(path) = exe_path() else {
+                return false;
+            };
+            let command = format!("\"{path}\" {}", super::AUTOSTART_ARG);
+            write_string(key.0, RUN_VALUE, &command);
+            autostart_enabled()
+        } else {
+            let err = unsafe { RegDeleteValueW(key.0, RUN_VALUE) };
+            err == ERROR_SUCCESS || !autostart_enabled()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn full_settings() -> Settings {
+        Settings {
+            paused: true,
+            auto_paste: false,
+            display_position: DisplayPosition::Previous,
+            double_ctrl_enabled: false,
+            double_ctrl_interval_ms: 600,
+            summon: SummonHotkey {
+                mods: MOD_ALT | MOD_WIN,
+                vk: 0x78, // F9
+            },
+            pattern_plain: false,
+            exclude_patterns: "secret-.*\n\ntoken".to_string(),
+            app_exclude_rules: "app:KeePass.exe\ntitle:銀行".to_string(),
+            sort_mode_dword: 2,
+            seen_hints: HashSet::from([HintContext::First, HintContext::Snippets]),
+            hint_use_count: 7,
+        }
+    }
+
+    #[test]
+    fn json_round_trip_full() {
+        let settings = full_settings();
+        let parsed = Settings::from_json_str(&settings.to_json_string()).unwrap();
+        assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn json_round_trip_default() {
+        let settings = Settings::default();
+        assert_eq!(
+            Settings::from_json_str(&settings.to_json_string()).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn json_uses_core_shapes() {
+        let value = full_settings().to_json_value();
+        assert_eq!(value["version"], json!(1));
+        // hotkey は core::hotkey の保存形そのまま
+        let hotkey = core_hotkey::parse_hotkey_settings(Some(&value["hotkey"].to_string()));
+        assert_eq!(hotkey.summon, "alt+super+F9");
+        assert!(!hotkey.double_ctrl_enabled);
+        assert_eq!(hotkey.double_ctrl_interval_ms, 600);
+        // appRules は core::app_exclude の保存形そのまま
+        let rules = crate::core::app_exclude::parse_app_exclude_rules(Some(
+            &value["exclude"]["appRules"].to_string(),
+        ));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].kind, AppExcludeKind::App);
+        assert_eq!(rules[0].pattern, "KeePass.exe");
+        assert_eq!(rules[1].kind, AppExcludeKind::Title);
+        // hints.seen は core::hint の保存形そのまま
+        let seen = hint::parse_seen_hints(Some(&value["hints"]["seen"].to_string()), false);
+        assert_eq!(
+            seen,
+            HashSet::from([HintContext::First, HintContext::Snippets])
+        );
+        assert_eq!(value["hints"]["useCount"], json!(7));
+        assert_eq!(value["displayPosition"], json!("previous"));
+        assert_eq!(value["sortMode"], json!("snippets"));
+        assert_eq!(value["exclude"]["patternMode"], json!("regex"));
+    }
+
+    #[test]
+    fn broken_fields_fall_back_per_field() {
+        let parsed = Settings::from_json_str(
+            r#"{
+                "paused": "yes",
+                "autoPaste": false,
+                "displayPosition": "nowhere",
+                "hotkey": {"summon": "ctrl+shift+KeyX", "doubleCtrlEnabled": false,
+                           "doubleCtrlIntervalMs": 99999},
+                "exclude": {"patternMode": "bogus", "patterns": ["ok", 42],
+                            "appRules": [{"kind": "unknown", "pattern": "x"}]},
+                "sortMode": "bogus",
+                "hints": {"seen": ["fifo", "unknown"], "useCount": "many"}
+            }"#,
+        )
+        .unwrap();
+        // 読める項目は活かす
+        assert!(!parsed.auto_paste);
+        assert!(!parsed.double_ctrl_enabled);
+        assert_eq!(parsed.double_ctrl_interval_ms, 1000);
+        assert_eq!(parsed.exclude_patterns, "ok");
+        assert_eq!(parsed.seen_hints, HashSet::from([HintContext::Fifo]));
+        // 壊れた項目だけ既定値（内部キーと衝突する summon も既定へ）
+        assert!(!parsed.paused);
+        assert_eq!(parsed.display_position, DisplayPosition::Cursor);
+        assert_eq!(parsed.summon, SummonHotkey::default());
+        assert!(parsed.pattern_plain);
+        assert_eq!(parsed.app_exclude_rules, "");
+        assert_eq!(parsed.sort_mode_dword, 0);
+        assert_eq!(parsed.hint_use_count, 0);
+    }
+
+    #[test]
+    fn whole_file_broken_is_error() {
+        assert!(Settings::from_json_str("{broken").is_err());
+        assert!(Settings::from_json_str("[1,2]").is_err());
+        assert!(Settings::from_json_str("\"text\"").is_err());
+        assert_eq!(Settings::from_json_str("{}").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn legacy_alias_shapes_are_accepted() {
+        // 平置きキー・数値表現・文字列パターン（手移行の保険）
+        let parsed = Settings::from_json_str(
+            r#"{
+                "displayPosition": 1,
+                "summon": "ctrl+alt+KeyB",
+                "doubleCtrlEnabled": false,
+                "doubleCtrlIntervalMs": 430,
+                "patternPlain": false,
+                "excludePatterns": "a\nb",
+                "appExcludeRules": "title:銀行",
+                "sortMode": 1,
+                "seenHints": ["first"],
+                "hintUseCount": 3
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.display_position, DisplayPosition::Center);
+        assert_eq!(
+            parsed.summon,
+            SummonHotkey {
+                mods: MOD_CTRL | MOD_ALT,
+                vk: 0x42
+            }
+        );
+        assert!(!parsed.double_ctrl_enabled);
+        assert_eq!(parsed.double_ctrl_interval_ms, 450); // core の50刻み丸め
+        assert!(!parsed.pattern_plain);
+        assert_eq!(parsed.exclude_patterns, "a\nb");
+        assert_eq!(parsed.app_exclude_rules, "title:銀行");
+        assert_eq!(parsed.sort_mode_dword, 1);
+        assert_eq!(parsed.seen_hints, HashSet::from([HintContext::First]));
+        assert_eq!(parsed.hint_use_count, 3);
+    }
+
+    #[test]
+    fn interval_is_clamped_by_core_rule_on_save() {
+        let mut settings = Settings::default();
+        settings.double_ctrl_interval_ms = 10;
+        assert_eq!(
+            settings.to_json_value()["hotkey"]["doubleCtrlIntervalMs"],
+            json!(150)
+        );
+        settings.double_ctrl_interval_ms = 5000;
+        assert_eq!(
+            settings.to_json_value()["hotkey"]["doubleCtrlIntervalMs"],
+            json!(1000)
+        );
+    }
+
+    #[test]
+    fn invalid_summon_is_saved_as_default() {
+        let mut settings = Settings::default();
+        settings.summon = SummonHotkey {
+            mods: MOD_CTRL,
+            vk: 0x43, // Ctrl+C: 修飾不足
+        };
+        assert_eq!(
+            settings.to_json_value()["hotkey"]["summon"],
+            json!("ctrl+shift+KeyV")
+        );
+    }
+
+    #[test]
+    fn summon_vk_code_round_trip_all_allowed() {
+        for vk in 0x00..=0xFFu32 {
+            if let Some(code) = vk_to_code(vk) {
+                assert_eq!(code_to_vk(code), Some(vk), "{code}");
+            }
+        }
+        // core の許可リストと一致する（core が受ける主キーは全部変換できる）
+        for code in [
+            "KeyA", "KeyZ", "Digit0", "Digit9", "F1", "F12", "Space", "Comma", "Period",
+            "Slash", "Semicolon", "Quote", "BracketLeft", "BracketRight", "Minus", "Equal",
+            "Backslash", "Backquote", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+            "Home", "End", "PageUp", "PageDown", "Insert", "Delete",
+        ] {
+            assert!(code_to_vk(code).is_some(), "{code}");
+            assert!(core_hotkey::normalize_hotkey(&format!("ctrl+alt+{code}")).is_ok(), "{code}");
+        }
+    }
+
+    #[test]
+    fn summon_core_string_round_trip() {
+        for (mods, vk, expected) in [
+            (MOD_CTRL | MOD_SHIFT, 0x56, "ctrl+shift+KeyV"),
+            (MOD_CTRL | MOD_ALT, 0x20, "ctrl+alt+Space"),
+            (MOD_ALT | MOD_WIN, 0x31, "alt+super+Digit1"),
+            (MOD_CTRL, 0x78, "ctrl+F9"),
+            (MOD_CTRL | MOD_SHIFT, 0xBC, "ctrl+shift+Comma"),
+            (MOD_CTRL | MOD_SHIFT, 0x26, "ctrl+shift+ArrowUp"),
+        ] {
+            let hotkey = SummonHotkey { mods, vk };
+            assert_eq!(hotkey.to_core_string().as_deref(), Some(expected));
+            assert_eq!(SummonHotkey::from_core_str(expected), Some(hotkey));
+            // 表示ラベルは core と一致する
+            assert_eq!(hotkey.label(), core_hotkey::hotkey_label(expected));
+        }
+        // 内部キー・修飾不足・未知ビットは変換できない
+        assert_eq!(
+            SummonHotkey {
+                mods: MOD_CTRL | MOD_SHIFT,
+                vk: 0x58
+            }
+            .to_core_string(),
+            None
+        );
+        assert_eq!(SummonHotkey::from_core_str("ctrl+KeyC"), None);
+        assert_eq!(
+            SummonHotkey {
+                mods: MOD_CTRL | MOD_SHIFT | 0x4000,
+                vk: 0x56
+            }
+            .to_core_string(),
+            None
+        );
+    }
+
+    #[test]
+    fn app_exclude_text_parse_and_format() {
+        let rules = parse_app_exclude_text("KeePass.exe\ntitle:銀行:ログイン\n app: 1password.exe \n\n");
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].kind, AppExcludeKind::App);
+        assert_eq!(rules[0].pattern, "KeePass.exe");
+        assert_eq!(rules[1].kind, AppExcludeKind::Title);
+        assert_eq!(rules[1].pattern, "銀行:ログイン");
+        assert_eq!(rules[2].pattern, "1password.exe");
+        // 戻すと接頭辞が補われる（裸の行は app: 付きになる）
+        assert_eq!(
+            format_app_exclude_text(&rules),
+            "app:KeePass.exe\ntitle:銀行:ログイン\napp:1password.exe"
+        );
+        assert_eq!(parse_app_exclude_text(""), Vec::new());
+        // 空パターンの編集中ルールも往復する
+        let blank = parse_app_exclude_text("app:");
+        assert_eq!(blank.len(), 1);
+        assert_eq!(format_app_exclude_text(&blank), "app:");
+    }
+
+    #[test]
+    fn exclude_patterns_trailing_newline_is_normalized() {
+        let mut settings = Settings::default();
+        settings.exclude_patterns = "a\nb\n".to_string();
+        let parsed = Settings::from_json_str(&settings.to_json_string()).unwrap();
+        assert_eq!(parsed.exclude_patterns, "a\nb");
+    }
+
+    #[test]
+    fn hint_state_helpers() {
+        let mut settings = Settings::default();
+        assert!(settings.should_show_hint(HintContext::First));
+        settings.hint_use_count = hint::FIRST_HINT_USE_LIMIT;
+        assert!(!settings.should_show_hint(HintContext::First));
+        assert!(settings.should_show_hint(HintContext::Fifo));
+        settings.mark_hint_seen(HintContext::Fifo);
+        assert!(!settings.should_show_hint(HintContext::Fifo));
+        // 既読は保存・復元で残る
+        let parsed = Settings::from_json_str(&settings.to_json_string()).unwrap();
+        assert_eq!(parsed.seen_hints, settings.seen_hints);
+        assert_eq!(parsed.hint_use_count, settings.hint_use_count);
+    }
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "pita-settings-test-{}-{tag}-{n}",
+                std::process::id()
+            ))
+            .join(SETTINGS_FILE_NAME)
+    }
+
+    #[test]
+    fn file_save_and_load_round_trip() {
+        let path = temp_settings_path("round-trip");
+        let settings = full_settings();
+        settings.save_to(&path).unwrap();
+        assert_eq!(try_load_from(&path).unwrap(), Some(settings.clone()));
+        assert_eq!(Settings::load_from(&path), settings);
+        // 一時ファイルが残らない
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        assert!(!PathBuf::from(tmp).exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn file_missing_is_none_and_default() {
+        let path = temp_settings_path("missing");
+        assert_eq!(try_load_from(&path).unwrap(), None);
+        assert_eq!(Settings::load_from(&path), Settings::default());
+    }
+
+    #[test]
+    fn save_preserves_unknown_keys() {
+        let path = temp_settings_path("unknown");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"futureTop": 1, "hotkey": {"futureNested": true}, "paused": true}"#,
+        )
+        .unwrap();
+        Settings::default().save_to(&path).unwrap();
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["futureTop"], json!(1));
+        assert_eq!(value["hotkey"]["futureNested"], json!(true));
+        // 既知キーは新しい値で上書きされる
+        assert_eq!(value["paused"], json!(false));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_backs_up_corrupt_file_before_overwriting() {
+        let path = temp_settings_path("corrupt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{broken").unwrap();
+        // 読む側はエラーとして区別できる（上書きしない判断材料）
+        assert!(try_load_from(&path).is_err());
+        Settings::default().save_to(&path).unwrap();
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".corrupt.bak");
+        assert_eq!(std::fs::read_to_string(PathBuf::from(backup)).unwrap(), "{broken");
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

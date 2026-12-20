@@ -12,20 +12,19 @@
 //!   - トレイ常駐・右クリックメニュー・自動起動・単一起動・呼び出しキー変更
 //!
 //! core/ との接続（2026-12-20 時点）:
-//!   - 接続済み: 除外判定（core::exclude / core::app_exclude）、
-//!     定型文マクロ展開（core::macro_expand）、履歴の保存・読込
-//!     （storage: DPAPI history.dpapi。テキスト項目のみ、画像は保持して書き戻す）
-//!   - 未接続: 履歴・検索・キューは `model` のシェル側表現
-//!     （core::history / core::fifo と仕様は同一。画像が core=PNG data URL、
-//!     シェル=DIB のため、変換境界を決めるのは統合担当）
+//!   - 接続済み: 除外判定、定型文マクロ展開、履歴の保存・読込
+//!     （storage: DPAPI history.dpapi。画像は DIB⇔PNG data URL 変換で保持）、
+//!     定型文エディタ、バックアップ／更新確認のUI入口、ヒント表示、
+//!     専用アイコン、GUI-CLI同期（sync: 世代番号＋三方マージ）、
+//!     設定統合（settings.json。CLI pause もここへ反映される）
+//!   - 履歴・検索・キューは `model` のシェル側表現（core と仕様同一。
+//!     検索は core の NFKC 正規化を使う）
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard_io;
 mod clipboard_secret;
 mod hook;
-mod model;
-mod settings;
 mod tray;
 
 use std::ffi::c_void;
@@ -52,9 +51,10 @@ use windows::{
 
 use clipboard_io::{ClipboardContent, ClipboardSource};
 use pita_native_win32::core::{app_exclude as core_app, exclude as core_exclude, macro_expand};
-use pita_native_win32::storage;
-use model::{History, Item, ItemKind, Queue, QueueMode, SortMode};
-use settings::{DisplayPosition, Settings, SummonHotkey, AUTOSTART_ARG};
+use pita_native_win32::core::hint as core_hint;
+use pita_native_win32::{backup, storage, sync, update};
+use pita_native_win32::model::{self, History, Item, ItemKind, Queue, QueueMode, SortMode};
+use pita_native_win32::settings::{self, DisplayPosition, Settings, SummonHotkey, AUTOSTART_ARG};
 
 // ---- 配色: 既存 pita UI v3（墨色と生成り・ライト） ----
 const BG: (u8, u8, u8) = (0xf3, 0xee, 0xe3);
@@ -86,6 +86,31 @@ const ID_QUEUE_STOP: i32 = 1025;
 const ID_PAUSED_LABEL: i32 = 1030;
 const ID_RESUME: i32 = 1031;
 const ID_EMPTY: i32 = 1032;
+const ID_ADD_SNIPPET: i32 = 1033;
+const ID_HINT_LABEL: i32 = 1034;
+const ID_HINT_CLOSE: i32 = 1035;
+const ID_SET_BACKUP_EXPORT: i32 = 1118;
+const ID_SET_BACKUP_IMPORT: i32 = 1119;
+const ID_SET_UPDATE_CHECK: i32 = 1120;
+const ID_ED_GROUP_LABEL: i32 = 1201;
+const ID_ED_GROUP: i32 = 1202;
+const ID_ED_NOTE_LABEL: i32 = 1203;
+const ID_ED_NOTE: i32 = 1204;
+const ID_ED_BODY_LABEL: i32 = 1205;
+const ID_ED_BODY: i32 = 1206;
+const ID_ED_SAVE: i32 = 1207;
+const ID_ED_CANCEL: i32 = 1208;
+const ID_ED_DELETE: i32 = 1209;
+const ID_PROMPT_LABEL: i32 = 1210;
+const ID_PROMPT_EDIT: i32 = 1211;
+const ID_PROMPT_OK: i32 = 1212;
+const ID_PROMPT_CANCEL: i32 = 1213;
+const MENU_ROW_EDIT: usize = 3004;
+/// 更新確認スレッドからの結果通知（LPARAM = Box<Option<UpdateInfo>>）
+const WM_APP_UPDATE_RESULT: u32 = WM_APP + 40;
+const WM_APP_SYNC_STAMP: u32 = WM_APP + 41;
+/// GUI-CLI同期: 履歴ファイル変化を定期確認するタイマー
+const TIMER_SYNC: usize = 3;
 // 設定画面（文字のみ）
 const ID_SET_PAUSED: i32 = 1101;
 const ID_SET_AUTOPASTE: i32 = 1102;
@@ -120,6 +145,13 @@ enum ListMode {
     Queue,
 }
 
+/// パスフレーズ入力パネルの用途。
+enum PromptAction {
+    None,
+    ExportBackup(std::path::PathBuf),
+    ImportBackup(String),
+}
+
 struct App {
     instance: HINSTANCE,
     hwnd: HWND,
@@ -143,6 +175,19 @@ struct App {
     paused_label: HWND,
     resume_btn: HWND,
     empty_label: HWND,
+    add_snippet_btn: HWND,
+    hint_label: HWND,
+    hint_close: HWND,
+    // 定型文エディタ
+    ed_controls: Vec<HWND>,
+    ed_group: HWND,
+    ed_note: HWND,
+    ed_body: HWND,
+    ed_delete: HWND,
+    // パスフレーズ入力
+    prompt_controls: Vec<HWND>,
+    prompt_label: HWND,
+    prompt_edit: HWND,
     // 設定画面のコントロール
     set_controls: Vec<HWND>,
     set_paused: HWND,
@@ -175,6 +220,21 @@ struct App {
     list_mode: ListMode,
     indicator: bool,
     show_settings: bool,
+    show_editor: bool,
+    editing_id: Option<u64>,
+    editor_snapshot: String,
+    editor_warned: bool,
+    prompt_action: PromptAction,
+    seen_hints: std::collections::HashSet<core_hint::HintContext>,
+    hint_use_count: u32,
+    active_hint: Option<core_hint::HintContext>,
+    update_info: Option<update::UpdateInfo>,
+    sync_stamp: Option<(u64, u64)>,
+    /// 前回同期時点の保存形式項目列とスタンプ（GUI-CLI三方マージの base）。
+    sync_base: Vec<storage::HistoryItem>,
+    sync_base_stamp: Option<sync::FileStamp>,
+    /// settings.json の変化検知用（CLI pause 等の取り込み）。
+    settings_stamp: Option<(u64, i128)>,
     capturing_hotkey: bool,
     hotkey_registered: bool,
     composing: bool,
@@ -188,9 +248,8 @@ struct App {
     hook_handle: Option<HHOOK>,
     quitting: bool,
     history_dirty: bool,
-    /// 読み込んだ画像項目（PNG data URL 形式）。シェルは DIB で扱うため
-    /// 表示はせず、保存時に元の位置へ戻して消さないようにする。
-    /// TODO(core接続): DIB⇔PNG 変換が入ったら表示・保存とも統合する。
+    /// PNG→DIB 変換できなかった画像項目。表示はできないが、
+    /// 保存時に元の位置へ戻して消さない。
     preserved_image_items: Vec<(usize, storage::HistoryItem)>,
 }
 
@@ -225,6 +284,17 @@ impl App {
             paused_label: HWND::default(),
             resume_btn: HWND::default(),
             empty_label: HWND::default(),
+            add_snippet_btn: HWND::default(),
+            hint_label: HWND::default(),
+            hint_close: HWND::default(),
+            ed_controls: Vec::new(),
+            ed_group: HWND::default(),
+            ed_note: HWND::default(),
+            ed_body: HWND::default(),
+            ed_delete: HWND::default(),
+            prompt_controls: Vec::new(),
+            prompt_label: HWND::default(),
+            prompt_edit: HWND::default(),
             set_controls: Vec::new(),
             set_paused: HWND::default(),
             set_autopaste: HWND::default(),
@@ -254,6 +324,19 @@ impl App {
             list_mode: ListMode::History,
             indicator: false,
             show_settings: false,
+            show_editor: false,
+            editing_id: None,
+            editor_snapshot: String::new(),
+            editor_warned: false,
+            prompt_action: PromptAction::None,
+            seen_hints: std::collections::HashSet::new(),
+            hint_use_count: 0,
+            active_hint: None,
+            update_info: None,
+            sync_stamp: None,
+            sync_base: Vec::new(),
+            sync_base_stamp: None,
+            settings_stamp: None,
             capturing_hotkey: false,
             hotkey_registered: false,
             composing: false,
@@ -567,6 +650,35 @@ unsafe fn update_bars(parent: HWND) {
         };
         set_text(app.empty_label, &text);
     }
+    // 定型文ビューでは追加ボタンを出す（任天堂方式: 文脈がある時だけ）
+    let show_add = app.sort_mode == SortMode::Snippets
+        && !app.indicator
+        && !app.show_settings
+        && !app.show_editor
+        && app.list_mode == ListMode::History;
+    show(app.add_snippet_btn, show_add);
+
+    // ヒント: 文脈が変わった時だけ一度出す（core::hint）
+    let hint_ctx = if app.indicator || app.show_settings || app.show_editor {
+        None
+    } else {
+        core_hint::active_hint_context(&core_hint::ActiveHintInput {
+            queue_active: app.queue.is_some(),
+            snippets_view: app.sort_mode == SortMode::Snippets,
+            seen: &app.seen_hints,
+            use_count: app.hint_use_count,
+        })
+    };
+    if hint_ctx != app.active_hint {
+        let app = &mut *app_ptr(parent);
+        app.active_hint = hint_ctx;
+    }
+    show(app.hint_label, hint_ctx.is_some());
+    show(app.hint_close, hint_ctx.is_some());
+    if let Some(ctx) = hint_ctx {
+        set_text(app.hint_label, ctx.text());
+    }
+
     layout(parent);
 }
 
@@ -661,13 +773,32 @@ unsafe fn layout(parent: HWND) {
         y += bar_h + gap;
     }
 
+    if IsWindowVisible(app.add_snippet_btn).as_bool() {
+        let _ = MoveWindow(app.add_snippet_btn, margin, y, scale(140, dpi), bar_h, true);
+        y += bar_h + gap;
+    }
     let footer_h = scale(26, dpi);
-    let body_h = (rc.bottom - rc.top - y - gap - footer_h - margin).max(0);
+    let hint_h = if IsWindowVisible(app.hint_label).as_bool() {
+        scale(24, dpi) + gap
+    } else {
+        0
+    };
+    let body_h = (rc.bottom - rc.top - y - gap - footer_h - hint_h - margin).max(0);
     if app.show_settings {
         layout_settings(parent, margin, y, w, body_h);
+    } else if app.show_editor {
+        layout_editor(parent, margin, y, w, body_h);
+    } else if !matches!(app.prompt_action, PromptAction::None) {
+        layout_prompt(parent, margin, y, w, body_h);
     } else {
         let _ = MoveWindow(app.list, margin, y, w, body_h, true);
         let _ = MoveWindow(app.empty_label, margin, y, w, body_h, true);
+    }
+    if hint_h > 0 {
+        let hint_y = y + body_h + gap;
+        let close_w = scale(28, dpi);
+        let _ = MoveWindow(app.hint_label, margin, hint_y, w - close_w - gap, scale(24, dpi), true);
+        let _ = MoveWindow(app.hint_close, margin + w - close_w, hint_y, close_w, scale(24, dpi), true);
     }
     let footer_y = y + body_h + gap;
     let sort_w = scale(84, dpi);
@@ -740,15 +871,23 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     let _ = MoveWindow(reset, x + w - reset_w, y, reset_w, row_h, true);
     y += row_h + gap;
 
+    // バックアップ／更新確認（set_controls 末尾3つ）
+    {
+        let third = (w - gap * 2) / 3;
+        for (i, btn) in app.set_controls[17..20].iter().enumerate() {
+            let _ = MoveWindow(*btn, x + (third + gap) * i as i32, y, third, scale(28, dpi), true);
+        }
+        y += scale(28, dpi) + gap;
+    }
     let patterns_label = app.set_controls[13];
     let app_label = app.set_controls[14];
     let note = app.set_controls[11];
     let close = app.set_controls[12];
     place!(patterns_label, scale(20, dpi), w);
-    let patterns_h = scale(56, dpi);
+    let patterns_h = scale(44, dpi);
     place!(app.set_patterns, patterns_h, w);
     place!(app_label, scale(20, dpi), w);
-    let rules_h = scale(44, dpi);
+    let rules_h = scale(36, dpi);
     place!(app.set_app_rules, rules_h, w);
     // 残りは注記と閉じるボタン
     let close_h = scale(28, dpi);
@@ -756,6 +895,47 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     let _ = MoveWindow(note, x, y, w, note_h, true);
     y += note_h + gap;
     let _ = MoveWindow(close, x, y.min(bottom - close_h), scale(120, dpi), close_h, true);
+}
+
+/// 定型文エディタ。グループ・メモ・本文を縦に積み、下に保存/やめる/削除。
+unsafe fn layout_editor(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32) {
+    let app = &*app_ptr(parent);
+    let dpi = app.dpi;
+    let gap = scale(4, dpi);
+    let label_h = scale(20, dpi);
+    let edit_h = scale(30, dpi);
+    let bottom = y + body_h;
+    let c = &app.ed_controls;
+    // [group_label, group, note_label, note, body_label, body, save, cancel, delete]
+    for (i, h) in [(0usize, label_h), (1, edit_h), (2, label_h), (3, edit_h), (4, label_h)] {
+        let _ = MoveWindow(c[i], x, y, w, h, true);
+        y += h + gap;
+    }
+    let btn_h = scale(30, dpi);
+    let body_edit_h = (bottom - y - btn_h - gap).max(scale(60, dpi));
+    let _ = MoveWindow(c[5], x, y, w, body_edit_h, true);
+    y += body_edit_h + gap;
+    let third = (w - gap * 2) / 3;
+    for (i, btn) in [c[6], c[7], c[8]].iter().enumerate() {
+        if IsWindowVisible(*btn).as_bool() {
+            let _ = MoveWindow(*btn, x + (third + gap) * i as i32, y, third, btn_h, true);
+        }
+    }
+}
+
+/// パスフレーズ入力。説明・入力・決定/やめるだけ。
+unsafe fn layout_prompt(parent: HWND, x: i32, mut y: i32, w: i32, _body_h: i32) {
+    let app = &*app_ptr(parent);
+    let dpi = app.dpi;
+    let gap = scale(6, dpi);
+    let _ = MoveWindow(app.prompt_label, x, y, w, scale(44, dpi), true);
+    y += scale(44, dpi) + gap;
+    let _ = MoveWindow(app.prompt_edit, x, y, w, scale(32, dpi), true);
+    y += scale(32, dpi) + gap;
+    let half = (w - gap) / 2;
+    let c = &app.prompt_controls;
+    let _ = MoveWindow(c[2], x, y, half, scale(30, dpi), true);
+    let _ = MoveWindow(c[3], x + half + gap, y, w - half - gap, scale(30, dpi), true);
 }
 
 unsafe fn cursor_index(parent: HWND) -> Option<usize> {
@@ -1256,12 +1436,61 @@ unsafe fn toggle_window(parent: HWND) {
 
 unsafe fn save_settings(parent: HWND) {
     let app = &mut *app_ptr(parent);
+    app.settings.seen_hints = app.seen_hints.clone();
+    app.settings.hint_use_count = app.hint_use_count;
     app.settings.sort_mode_dword = match app.sort_mode {
         SortMode::Recent => 0,
         SortMode::Frequent => 1,
         SortMode::Snippets => 2,
     };
     app.settings.save();
+    app.settings_stamp = settings_file_stamp();
+}
+
+/// settings.json の (長さ, 更新時刻ナノ秒)。外部変更検知用。
+fn settings_file_stamp() -> Option<(u64, i128)> {
+    let path = settings::settings_file_path().ok()?;
+    let stamp = sync::stamp_file(&path).ok().flatten()?;
+    Some((stamp.len, stamp.modified_nanos.unwrap_or(0)))
+}
+
+/// CLI 等が settings.json を書き換えたら取り込む（pause・除外パターン等）。
+/// 設定画面表示中・ホットキー捕捉中は次回へ回す（編集中の値を潰さない）。
+/// 呼び出しキー／二重Ctrlが変わっていたら登録も追随する。
+unsafe fn check_external_settings_change(parent: HWND) {
+    let stamp = settings_file_stamp();
+    let app = &*app_ptr(parent);
+    if stamp == app.settings_stamp || app.show_settings || app.capturing_hotkey {
+        return;
+    }
+    let Ok(path) = settings::settings_file_path() else { return };
+    let Ok(Some(loaded)) = settings::try_load_from(&path) else {
+        (*app_ptr(parent)).settings_stamp = stamp;
+        return;
+    };
+    let old_summon = app.settings.summon;
+    let old_double = (
+        app.settings.double_ctrl_enabled,
+        app.settings.double_ctrl_interval_ms,
+    );
+    let app = &mut *app_ptr(parent);
+    app.settings = loaded;
+    app.settings_stamp = stamp;
+    app.seen_hints = app.settings.seen_hints.clone();
+    app.hint_use_count = app.settings.hint_use_count;
+    if (app.settings.double_ctrl_enabled, app.settings.double_ctrl_interval_ms) != old_double {
+        hook::set_double_ctrl(
+            app.settings.double_ctrl_enabled,
+            app.settings.double_ctrl_interval_ms,
+        );
+    }
+    if app.settings.summon != old_summon {
+        let summon = app.settings.summon;
+        app.hotkey_registered = register_summon(parent, summon);
+    }
+    tray::add(parent, app.settings.paused);
+    update_bars(parent);
+    refresh_status(parent);
 }
 
 /// 項目をクリップボードへ書く。成功したら反響除外用にシーケンスを覚える。
@@ -1387,6 +1616,10 @@ unsafe fn confirm_item(parent: HWND, id: u64, invert: bool) {
     // 使った項目は先頭へ（使用回数も増える）
     {
         let app = &mut *app_ptr(parent);
+        app.hint_use_count = app.hint_use_count.saturating_add(1);
+        if app.hint_use_count <= core_hint::FIRST_HINT_USE_LIMIT {
+            save_settings(parent);
+        }
         match item.kind {
             ItemKind::Text => {
                 app.history.add_text(&item.text, now_ms());
@@ -1840,27 +2073,103 @@ unsafe fn on_clipboard_update(parent: HWND, initial: bool) {
 
 // ---- 履歴の保存・読込（storage: DPAPI history.dpapi） ----
 
-/// 起動時に保存済み履歴を読む。テキスト項目は表示用に変換し、画像項目
-/// （PNG data URL）は DIB 変換が無いため表示せず保持だけする
-/// （保存時に書き戻し、Tauri 版の画像を消さない）。
+/// 起動時に保存済み履歴を読む。画像項目（PNG data URL）は DIB へ変換して
+/// 表示・貼り付けできる形にする。読んだ内容を GUI-CLI 同期の base とする。
 unsafe fn load_history(parent: HWND) {
-    let outcome = match storage::load_history() {
+    let Ok(path) = storage::history_file_path() else { return };
+    let outcome = match sync::load_history_synced(
+        &path,
+        storage::dpapi_protect,
+        storage::dpapi_unprotect,
+    ) {
         Ok(outcome) => outcome,
         Err(_) => return, // 読めない場合は空で始める（上書きは保存時までしない）
     };
     let app = &mut *app_ptr(parent);
-    for (pos, item) in outcome.items.into_iter().enumerate() {
-        if item.is_image() {
-            app.preserved_image_items.push((pos, item));
-            continue;
+    app.sync_base = outcome.items.clone();
+    app.sync_base_stamp = outcome.stamp.clone();
+    apply_storage_items(parent, outcome.items);
+}
+
+/// ヒント既読・使用回数を設定から復元する。
+unsafe fn load_hints(parent: HWND) {
+    let app = &mut *app_ptr(parent);
+    app.seen_hints = app.settings.seen_hints.clone();
+    app.hint_use_count = app.settings.hint_use_count;
+}
+
+/// GUI-CLI同期: CLI等が履歴ファイルを書き換えたら三方マージで取り込む。
+/// 自分の保存直後は stamp を更新してあるので誤検知しない。
+/// 未保存変更がある間は取り込まず、保存時のマージ（save_history_merged）に任せる。
+unsafe fn check_external_history_change(parent: HWND) {
+    check_external_settings_change(parent);
+    let stamp = sync::history_stamp();
+    let app = &*app_ptr(parent);
+    if stamp == app.sync_stamp || app.history_dirty {
+        return;
+    }
+    // 編集中・プロンプト中は取り込みを次回へ回す
+    if app.show_editor || !matches!(app.prompt_action, PromptAction::None) {
+        return;
+    }
+    let Ok(path) = storage::history_file_path() else { return };
+    let Ok(remote) = sync::load_history_synced(
+        &path,
+        storage::dpapi_protect,
+        storage::dpapi_unprotect,
+    ) else {
+        return;
+    };
+    let current = current_storage_items(parent);
+    let base = (*app_ptr(parent)).sync_base.clone();
+    let merged = sync::merge_histories(&base, &current, &remote.items);
+    let needs_save = merged.items != remote.items;
+    let app = &mut *app_ptr(parent);
+    app.sync_base = remote.items;
+    app.sync_base_stamp = remote.stamp;
+    app.sync_stamp = sync::history_stamp();
+    apply_storage_items(parent, merged.items);
+    refilter(parent);
+    if needs_save {
+        mark_history_dirty(parent);
+    }
+}
+
+/// 現在の履歴を保存形式で（変換できない画像の保持分も元の位置へ戻す）。
+unsafe fn current_storage_items(parent: HWND) -> Vec<storage::HistoryItem> {
+    let mut items = history_storage_items(parent);
+    let preserved = (*app_ptr(parent)).preserved_image_items.clone();
+    for (pos, image) in &preserved {
+        if !items.iter().any(|i| i.id == image.id) {
+            let at = (*pos).min(items.len());
+            items.insert(at, image.clone());
         }
-        let id = app.history.next_id();
-        let mut converted = Item::text_item(id, item.text, item.copied_at.max(0) as u64);
-        converted.use_count = item.use_count.max(1);
-        converted.pinned = item.pinned;
-        converted.group = item.group.unwrap_or_default();
-        converted.note = item.note.unwrap_or_default();
-        app.history.items.push(converted);
+    }
+    items
+}
+
+/// 保存完了の反映: base を実際に書かれた内容へ進め、外部変更を
+/// マージした場合は画面へも取り込む（未保存変更が無いときだけ）。
+unsafe fn on_history_saved(parent: HWND, outcome: Option<sync::MergedSaveOutcome>) {
+    match outcome {
+        Some(outcome) => {
+            let app = &mut *app_ptr(parent);
+            app.sync_base = outcome.items.clone();
+            app.sync_base_stamp = outcome.stamp.clone();
+            app.sync_stamp = sync::history_stamp();
+            if outcome.external_merged
+                && !app.history_dirty
+                && !app.show_editor
+                && matches!(app.prompt_action, PromptAction::None)
+            {
+                apply_storage_items(parent, outcome.items);
+                refilter(parent);
+            }
+        }
+        None => {
+            // 保存失敗: 未保存状態に戻して次の機会に再試行する
+            (*app_ptr(parent)).history_dirty = true;
+        }
     }
 }
 
@@ -1874,57 +2183,64 @@ static SAVE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 unsafe fn save_history_now(parent: HWND, synchronous: bool) {
-    let items: Vec<storage::HistoryItem> = {
+    let (items, base, base_stamp) = {
         let app = &mut *app_ptr(parent);
         if !app.history_dirty {
             return;
         }
         app.history_dirty = false;
-        let mut items: Vec<storage::HistoryItem> = app
-            .history
-            .items
-            .iter()
-            .filter(|i| i.kind == ItemKind::Text)
-            .map(|i| storage::HistoryItem {
-                id: format!("{}-{}", i.copied_at_ms, i.id),
-                text: i.text.clone(),
-                kind: storage::ItemKind::Text,
-                image_data_url: None,
-                image_width: None,
-                image_height: None,
-                copied_at: i.copied_at_ms as i64,
-                use_count: i.use_count,
-                pinned: i.pinned,
-                group: if i.group.is_empty() {
-                    None
-                } else {
-                    Some(i.group.clone())
-                },
-                note: if i.note.is_empty() {
-                    None
-                } else {
-                    Some(i.note.clone())
-                },
-            })
-            .collect();
-        // 保持していた画像項目を元の位置へ戻す
-        for (pos, image) in &app.preserved_image_items {
-            let at = (*pos).min(items.len());
-            items.insert(at, image.clone());
-        }
-        items
+        (
+            current_storage_items(parent),
+            app.sync_base.clone(),
+            app.sync_base_stamp.clone(),
+        )
+    };
+    let Ok(path) = storage::history_file_path() else {
+        (*app_ptr(parent)).history_dirty = true;
+        return;
     };
     let generation =
         SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if synchronous {
-        let _ = storage::save_history(&items);
+        let outcome = sync::save_history_merged(
+            &path,
+            &base,
+            base_stamp.as_ref(),
+            &items,
+            sync::WRITER_GUI,
+            storage::dpapi_protect,
+            storage::dpapi_unprotect,
+        )
+        .ok();
+        on_history_saved(parent, outcome);
     } else {
         // 数十MB級になり得るため UI スレッド外で書く。
-        // より新しい保存が始まっていたら古い分は捨てる。
+        // より新しい保存が始まっていたら古い分は捨てる（新しい保存が
+        // 同じ変更を含むため）。書き込み自体は sync のロックで直列化される。
+        let hwnd_raw = parent.0 as isize;
         std::thread::spawn(move || {
-            if SAVE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
-                let _ = storage::save_history(&items);
+            if SAVE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
             }
+            let outcome = sync::save_history_merged(
+                &path,
+                &base,
+                base_stamp.as_ref(),
+                &items,
+                sync::WRITER_GUI,
+                storage::dpapi_protect,
+                storage::dpapi_unprotect,
+            )
+            .ok();
+            let boxed = Box::new(outcome);
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_SYNC_STAMP,
+                    WPARAM(0),
+                    LPARAM(Box::into_raw(boxed) as isize),
+                )
+            };
         });
     }
 }
@@ -1965,6 +2281,472 @@ unsafe fn sync_settings_controls(parent: HWND) {
     }
 }
 
+// ---- 定型文エディタ ----
+
+unsafe fn editor_contents(parent: HWND) -> (String, String, String) {
+    let app = &*app_ptr(parent);
+    (
+        get_text(app.ed_group).trim().to_string(),
+        get_text(app.ed_note).trim().to_string(),
+        get_text(app.ed_body),
+    )
+}
+
+unsafe fn set_show_editor(parent: HWND, show_editor: bool) {
+    {
+        let app = &mut *app_ptr(parent);
+        app.show_editor = show_editor;
+        if show_editor {
+            app.indicator = false;
+            app.show_settings = false;
+        }
+    }
+    let app = &*app_ptr(parent);
+    show(app.list, !show_editor);
+    show(app.empty_label, false);
+    for hwnd in &app.ed_controls {
+        show(*hwnd, show_editor);
+    }
+    if show_editor {
+        for hwnd in &app.set_controls {
+            show(*hwnd, false);
+        }
+        show(app.ed_delete, app.editing_id.is_some());
+        let body = app.ed_body;
+        let _ = SetFocus(Some(body));
+        // 本文末尾へカーソル
+        SendMessageW(body, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+    }
+    update_bars(parent);
+    layout(parent);
+}
+
+/// カーソル行（または新規）でエディタを開く。画像は編集できない。
+unsafe fn open_editor(parent: HWND, target: Option<u64>) {
+    let (group, note, body) = match target {
+        Some(id) => {
+            let app = &*app_ptr(parent);
+            match app.history.get(id) {
+                Some(item) if item.kind == ItemKind::Text => {
+                    (item.group.clone(), item.note.clone(), item.text.clone())
+                }
+                _ => {
+                    flash(parent, "画像は編集できません");
+                    return;
+                }
+            }
+        }
+        None => (String::new(), String::new(), String::new()),
+    };
+    {
+        let app = &mut *app_ptr(parent);
+        app.editing_id = target;
+        app.editor_snapshot = format!("{group}\u{1}{note}\u{1}{body}");
+        app.editor_warned = false;
+        set_text(app.ed_group, &group);
+        set_text(app.ed_note, &note);
+        set_text(app.ed_body, &body);
+    }
+    set_show_editor(parent, true);
+}
+
+unsafe fn close_editor(parent: HWND, force: bool) {
+    if !force {
+        let (group, note, body) = editor_contents(parent);
+        let app = &*app_ptr(parent);
+        let current = format!("{group}\u{1}{note}\u{1}{body}");
+        if current != app.editor_snapshot && !app.editor_warned {
+            (*app_ptr(parent)).editor_warned = true;
+            flash(parent, "未保存の変更があります。もう一度 Esc で破棄します");
+            return;
+        }
+    }
+    (*app_ptr(parent)).editing_id = None;
+    set_show_editor(parent, false);
+    refilter(parent);
+    let edit = (*app_ptr(parent)).edit;
+    let _ = SetFocus(Some(edit));
+}
+
+unsafe fn save_editor(parent: HWND) {
+    let (group, note, body) = editor_contents(parent);
+    if body.trim().is_empty() {
+        flash(parent, "本文が空です");
+        return;
+    }
+    let now = now_ms();
+    let app = &mut *app_ptr(parent);
+    match app.editing_id {
+        Some(id) => {
+            // 同じ本文の別項目があればそちらへ寄せて重複させない
+            let dup = app
+                .history
+                .items
+                .iter()
+                .find(|i| i.id != id && i.kind == ItemKind::Text && i.text == body)
+                .map(|i| i.id);
+            if let Some(dup_id) = dup {
+                app.history.remove(id);
+                if let Some(item) = app.history.items.iter_mut().find(|i| i.id == dup_id) {
+                    item.pinned = true;
+                    item.group = group;
+                    item.note = note;
+                }
+            } else if let Some(item) = app.history.items.iter_mut().find(|i| i.id == id) {
+                item.text = body;
+                item.pinned = true;
+                item.group = group;
+                item.note = note;
+            }
+        }
+        None => {
+            if let Some(id) = app.history.add_text(&body, now) {
+                if let Some(item) = app.history.items.iter_mut().find(|i| i.id == id) {
+                    item.pinned = true;
+                    item.group = group;
+                    item.note = note;
+                }
+            }
+        }
+    }
+    app.editing_id = None;
+    mark_history_dirty(parent);
+    set_show_editor(parent, false);
+    // 定型文ビューで見せる
+    (*app_ptr(parent)).sort_mode = SortMode::Snippets;
+    save_settings(parent);
+    refilter(parent);
+    set_cursor(parent, 0);
+    flash(parent, "定型文を保存しました");
+    let edit = (*app_ptr(parent)).edit;
+    let _ = SetFocus(Some(edit));
+}
+
+unsafe fn delete_editor_item(parent: HWND) {
+    let app = &mut *app_ptr(parent);
+    if let Some(id) = app.editing_id.take() {
+        if let Some((item, pos)) = app.history.remove(id) {
+            app.selected.retain(|x| *x != id);
+            app.undo_removed = Some((item, pos));
+            mark_history_dirty(parent);
+        }
+    }
+    set_show_editor(parent, false);
+    refilter(parent);
+    flash(parent, "定型文を削除しました（Ctrl+Zで元に戻す）");
+    let edit = (*app_ptr(parent)).edit;
+    let _ = SetFocus(Some(edit));
+}
+
+// ---- パスフレーズ入力とバックアップ／更新 ----
+
+unsafe fn show_prompt(parent: HWND, action: PromptAction, label: &str) {
+    {
+        let app = &mut *app_ptr(parent);
+        app.prompt_action = action;
+        app.indicator = false;
+        set_text(app.prompt_label, label);
+        set_text(app.prompt_edit, "");
+    }
+    let app = &*app_ptr(parent);
+    show(app.list, false);
+    show(app.empty_label, false);
+    for hwnd in &app.set_controls {
+        show(*hwnd, false);
+    }
+    for hwnd in &app.prompt_controls {
+        show(*hwnd, true);
+    }
+    let edit = app.prompt_edit;
+    let _ = SetFocus(Some(edit));
+    layout(parent);
+}
+
+unsafe fn hide_prompt(parent: HWND) {
+    (*app_ptr(parent)).prompt_action = PromptAction::None;
+    let app = &*app_ptr(parent);
+    for hwnd in &app.prompt_controls {
+        show(*hwnd, false);
+    }
+    show(app.list, true);
+    update_bars(parent);
+    layout(parent);
+    let edit = app.edit;
+    let _ = SetFocus(Some(edit));
+}
+
+/// 現在の履歴を保存形式へ（画像は DIB→PNG data URL 変換、失敗分は保持分で補う）。
+unsafe fn history_storage_items(parent: HWND) -> Vec<storage::HistoryItem> {
+    let app = &*app_ptr(parent);
+    let mut items: Vec<storage::HistoryItem> = Vec::new();
+    for i in &app.history.items {
+        let id = if i.storage_id.is_empty() {
+            format!("{}-{}", i.copied_at_ms, i.id)
+        } else {
+            i.storage_id.clone()
+        };
+        let base = storage::HistoryItem {
+            id,
+            text: i.text.clone(),
+            kind: storage::ItemKind::Text,
+            image_data_url: None,
+            image_width: None,
+            image_height: None,
+            copied_at: i.copied_at_ms as i64,
+            use_count: i.use_count,
+            pinned: i.pinned,
+            group: if i.group.is_empty() { None } else { Some(i.group.clone()) },
+            note: if i.note.is_empty() { None } else { Some(i.note.clone()) },
+        };
+        if i.kind == ItemKind::Image {
+            match pita_native_win32::png::dib_to_png_data_url(&i.dib) {
+                Ok(url) => items.push(storage::HistoryItem {
+                    text: String::new(),
+                    kind: storage::ItemKind::Image,
+                    image_data_url: Some(url),
+                    image_width: Some(i.image_width.max(0) as u32),
+                    image_height: Some(i.image_height.max(0) as u32),
+                    ..base
+                }),
+                Err(_) => {} // 変換できない画像は保存対象から外す（容量ガードと同方針）
+            }
+        } else {
+            items.push(base);
+        }
+    }
+    items
+}
+
+/// 保存形式の項目列をシェル履歴へ取り込む（画像は PNG→DIB 変換）。
+/// 変換できない画像は preserved へ退避して消さない。
+unsafe fn apply_storage_items(parent: HWND, items: Vec<storage::HistoryItem>) {
+    let app = &mut *app_ptr(parent);
+    app.history.items.clear();
+    app.preserved_image_items.clear();
+    app.selected.clear();
+    app.anchor = None;
+    for (pos, item) in items.into_iter().enumerate() {
+        if item.is_image() {
+            let decoded = item.image_data_url.as_deref().and_then(|url| {
+                let rgba = pita_native_win32::png::png_data_url_to_rgba(url).ok()?;
+                let dib = pita_native_win32::png::rgba_to_dib(&rgba).ok()?;
+                Some((dib, rgba.width, rgba.height))
+            });
+            match decoded {
+                Some((dib, w, h)) => {
+                    let id = app.history.next_id();
+                    let mut converted = Item::image_item(
+                        id,
+                        dib,
+                        8, // CF_DIB
+                        w as i32,
+                        h as i32,
+                        item.copied_at.max(0) as u64,
+                    );
+                    converted.storage_id = item.id.clone();
+                    converted.use_count = item.use_count.max(1);
+                    converted.pinned = item.pinned;
+                    converted.group = item.group.clone().unwrap_or_default();
+                    converted.note = item.note.clone().unwrap_or_default();
+                    app.history.items.push(converted);
+                }
+                None => app.preserved_image_items.push((pos, item)),
+            }
+            continue;
+        }
+        let id = app.history.next_id();
+        let mut converted = Item::text_item(id, item.text.clone(), item.copied_at.max(0) as u64);
+        converted.storage_id = item.id.clone();
+        converted.use_count = item.use_count.max(1);
+        converted.pinned = item.pinned;
+        converted.group = item.group.clone().unwrap_or_default();
+        converted.note = item.note.clone().unwrap_or_default();
+        app.history.items.push(converted);
+    }
+}
+
+unsafe fn pick_file(parent: HWND, save: bool, title: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+        OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buf = vec![0u16; 1024];
+    if save {
+        let name: Vec<u16> = "pita-backup.json\0".encode_utf16().collect();
+        buf[..name.len()].copy_from_slice(&name);
+    }
+    let filter: Vec<u16> = "JSON (*.json)\0*.json\0すべてのファイル\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: parent,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: if save {
+            OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST
+        } else {
+            OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
+        },
+        ..Default::default()
+    };
+    let ok = if save {
+        GetSaveFileNameW(&mut ofn)
+    } else {
+        GetOpenFileNameW(&mut ofn)
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+unsafe fn start_backup_export(parent: HWND) {
+    if let Some(path) = pick_file(parent, true, "バックアップを書き出す") {
+        show_prompt(
+            parent,
+            PromptAction::ExportBackup(path),
+            "暗号化する場合はパスフレーズを入力してください。\n空のまま決定すると平文JSONで書き出します。",
+        );
+    }
+}
+
+unsafe fn start_backup_import(parent: HWND) {
+    let Some(path) = pick_file(parent, false, "バックアップを読み込む") else {
+        return;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            if backup::is_encrypted_backup_text(&text) {
+                show_prompt(
+                    parent,
+                    PromptAction::ImportBackup(text),
+                    "このバックアップは暗号化されています。\nパスフレーズを入力してください。",
+                );
+            } else {
+                finish_backup_import(parent, backup::parse_backup(&text));
+            }
+        }
+        Err(_) => flash(parent, "ファイルを読み込めませんでした"),
+    }
+}
+
+unsafe fn finish_backup_import(
+    parent: HWND,
+    parsed: std::result::Result<backup::PlainBackup, String>,
+) {
+    match parsed {
+        Ok(backup_data) => {
+            let current = history_storage_items(parent);
+            let merged = backup::merge_histories(current, backup_data.items);
+            let count = merged.len();
+            apply_storage_items(parent, merged);
+            mark_history_dirty(parent);
+            refilter(parent);
+            set_cursor(parent, 0);
+            flash(parent, &format!("バックアップを読み込みました（{count}件）"));
+        }
+        Err(reason) => flash(parent, &format!("読み込めませんでした: {reason}")),
+    }
+}
+
+unsafe fn confirm_prompt(parent: HWND) {
+    let passphrase = get_text((*app_ptr(parent)).prompt_edit);
+    let action = std::mem::replace(
+        &mut (*app_ptr(parent)).prompt_action,
+        PromptAction::None,
+    );
+    hide_prompt(parent);
+    match action {
+        PromptAction::None => {}
+        PromptAction::ExportBackup(path) => {
+            let items = history_storage_items(parent);
+            let now = now_ms() as i64;
+            let result = if passphrase.is_empty() {
+                Ok(backup::export_backup_json(items, now))
+            } else {
+                backup::encrypt_backup(items, &passphrase, now)
+            };
+            match result.and_then(|text| {
+                std::fs::write(&path, text).map_err(|e| e.to_string())
+            }) {
+                Ok(()) => flash(
+                    parent,
+                    if passphrase.is_empty() {
+                        "バックアップを書き出しました（平文）"
+                    } else {
+                        "バックアップを書き出しました（暗号化）"
+                    },
+                ),
+                Err(reason) => flash(parent, &format!("書き出せませんでした: {reason}")),
+            }
+        }
+        PromptAction::ImportBackup(text) => {
+            finish_backup_import(parent, backup::decrypt_backup(&text, &passphrase));
+        }
+    }
+}
+
+/// 更新確認を別スレッドで実行し、結果を WM_APP_UPDATE_RESULT で受ける。
+unsafe fn start_update_check(parent: HWND, manual: bool) {
+    let hwnd_raw = parent.0 as isize;
+    std::thread::spawn(move || {
+        let info = update::check_for_update();
+        let boxed = Box::into_raw(Box::new((info, manual)));
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut c_void)),
+                WM_APP_UPDATE_RESULT,
+                WPARAM(0),
+                LPARAM(boxed as isize),
+            );
+        }
+    });
+    if manual {
+        flash(parent, "更新を確認しています…");
+    }
+}
+
+unsafe fn on_update_result(parent: HWND, lparam: LPARAM) {
+    let (info, manual) = *Box::from_raw(lparam.0 as *mut (Option<update::UpdateInfo>, bool));
+    // 確認時刻を記録（日次制御）
+    if let Ok(dir) = storage::app_data_dir() {
+        let path = dir.join("update-state.json");
+        let mut state = update::UpdateState::load(&path);
+        state.mark_checked(now_ms() as i64);
+        if let Some(info) = &info {
+            if state.should_notify(info) {
+                // 通知したら既読にしない（次回も知らせる）。手動確認では即表示。
+            }
+        }
+        let _ = state.save(&path);
+    }
+    match info {
+        Some(info) => {
+            let text = info.banner_text();
+            (*app_ptr(parent)).update_info = Some(info);
+            flash(parent, &format!("{text}（設定の「更新を確認する」で詳細）"));
+            if manual {
+                if let Some(info) = &(*app_ptr(parent)).update_info {
+                    let _ = update::open_releases_page(info);
+                }
+            }
+        }
+        None => {
+            if manual {
+                flash(parent, "最新版です");
+            }
+        }
+    }
+}
+
 unsafe fn set_show_settings(parent: HWND, show_settings: bool) {
     if !show_settings && (*app_ptr(parent)).capturing_hotkey {
         cancel_hotkey_capture(parent);
@@ -1976,8 +2758,15 @@ unsafe fn set_show_settings(parent: HWND, show_settings: bool) {
             app.indicator = false;
         }
     }
+    if show_settings {
+        let app = &mut *app_ptr(parent);
+        app.show_editor = false;
+        for hwnd in &app.ed_controls.clone() {
+            show(*hwnd, false);
+        }
+    }
     let app = &*app_ptr(parent);
-    show(app.list, !show_settings);
+    show(app.list, !show_settings && !app.show_editor);
     show(app.empty_label, false);
     for hwnd in &app.set_controls {
         show(*hwnd, show_settings);
@@ -2171,6 +2960,15 @@ unsafe fn delete_cursor_item(parent: HWND) {
 
 unsafe fn escape_pressed(parent: HWND) {
     let app = &*app_ptr(parent);
+    if !matches!(app.prompt_action, PromptAction::None) {
+        hide_prompt(parent);
+        flash(parent, "取り消しました");
+        return;
+    }
+    if app.show_editor {
+        close_editor(parent, false);
+        return;
+    }
     if app.show_settings {
         set_show_settings(parent, false);
         return;
@@ -2363,9 +3161,18 @@ unsafe fn handle_history_key(parent: HWND, vk: u32) -> bool {
             true
         }
         x if x == VK_F2.0 as u32 => {
-            // TODO: 定型文エディタ（グループ・メモ・本文、CSV入出力）は未実装。
-            // core::templates が持つロジックへ接続する。
-            flash(parent, "定型文の編集は未実装です（Ctrl+Pでピン留め）");
+            if app.list_mode == ListMode::History {
+                if let Some(index) = cursor_index(parent) {
+                    if let Some(id) = app.visible.get(index).copied() {
+                        open_editor(parent, Some(id));
+                    }
+                }
+            }
+            true
+        }
+        0x4E if ctrl => {
+            // Ctrl+N 新規 定型文
+            open_editor(parent, None);
             true
         }
         _ => false,
@@ -2433,6 +3240,7 @@ unsafe fn row_context_menu(parent: HWND, index: usize, point: POINT) {
             w!("まとめ選択に入れる")
         },
     );
+    let _ = AppendMenuW(menu, MF_STRING, MENU_ROW_EDIT, w!("編集する (F2)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, MENU_ROW_DELETE, w!("この行を削除 (Delete)"));
     let _ = SetForegroundWindow(parent);
@@ -2454,6 +3262,10 @@ unsafe fn row_context_menu(parent: HWND, index: usize, point: POINT) {
             refilter(parent);
         }
         MENU_ROW_SELECT => toggle_selected(parent, index),
+        MENU_ROW_EDIT => {
+            open_editor(parent, Some(id));
+            return;
+        }
         MENU_ROW_DELETE => delete_cursor_item(parent),
         _ => {}
     }
@@ -2481,7 +3293,9 @@ unsafe extern "system" fn control_proc(
     }
     let is_edit = hwnd == (*app).edit;
     let is_list = hwnd == (*app).list;
-    let is_settings = !is_edit && !is_list;
+    let in_editor = (*app).ed_controls.contains(&hwnd);
+    let in_prompt = (*app).prompt_controls.contains(&hwnd);
+    let is_settings = !is_edit && !is_list && !in_editor && !in_prompt;
 
     match msg {
         WM_IME_STARTCOMPOSITION => (*app).composing = true,
@@ -2495,7 +3309,50 @@ unsafe extern "system" fn control_proc(
             if msg == WM_SYSKEYDOWN && (is_edit || is_list) && handle_alt_key(parent, vk) {
                 return LRESULT(0);
             }
-            if is_edit || is_list {
+            if in_editor {
+                if vk == VK_ESCAPE.0 as u32 {
+                    close_editor(parent, false);
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 as u32 && key_down(VK_CONTROL) {
+                    save_editor(parent);
+                    return LRESULT(0);
+                }
+                if vk == VK_TAB.0 as u32 {
+                    let controls: Vec<HWND> = (*app)
+                        .ed_controls
+                        .iter()
+                        .copied()
+                        .filter(|h| IsWindowVisible(*h).as_bool())
+                        .collect();
+                    // STATIC はフォーカス不可: EDIT/BUTTON だけ巡回
+                    let focusable: Vec<HWND> = controls
+                        .into_iter()
+                        .filter(|h| {
+                            *h == (*app).ed_group
+                                || *h == (*app).ed_note
+                                || *h == (*app).ed_body
+                                || GetDlgCtrlID(*h) >= ID_ED_SAVE
+                        })
+                        .collect();
+                    if let Some(pos) = focusable.iter().position(|h| *h == hwnd) {
+                        let dir = if key_down(VK_SHIFT) { -1isize } else { 1 };
+                        let next = (pos as isize + dir).rem_euclid(focusable.len() as isize);
+                        let _ = SetFocus(Some(focusable[next as usize]));
+                    }
+                    return LRESULT(0);
+                }
+            } else if in_prompt {
+                if vk == VK_ESCAPE.0 as u32 {
+                    hide_prompt(parent);
+                    flash(parent, "取り消しました");
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 as u32 {
+                    confirm_prompt(parent);
+                    return LRESULT(0);
+                }
+            } else if is_edit || is_list {
                 if handle_history_key(parent, vk) {
                     return LRESULT(0);
                 }
@@ -2683,6 +3540,10 @@ unsafe fn apply_fonts(app: &App) {
         app.resume_btn,
     ];
     all.extend(app.set_controls.iter().copied());
+    all.extend(app.ed_controls.iter().copied());
+    all.extend(app.prompt_controls.iter().copied());
+    all.push(app.add_snippet_btn);
+    all.push(app.hint_close);
     for hwnd in all {
         if !hwnd.0.is_null() {
             SendMessageW(
@@ -2693,7 +3554,7 @@ unsafe fn apply_fonts(app: &App) {
             );
         }
     }
-    for hwnd in [app.status, app.queue_label, app.paused_label, app.empty_label] {
+    for hwnd in [app.status, app.queue_label, app.paused_label, app.empty_label, app.hint_label] {
         if !hwnd.0.is_null() {
             SendMessageW(
                 hwnd,
@@ -2776,6 +3637,52 @@ unsafe fn create_controls(parent: HWND) -> bool {
         ID_PAUSED_LABEL,
     );
     app.resume_btn = create_control(parent, inst, w!("BUTTON"), w!("再開する"), WS_TABSTOP.0, ID_RESUME);
+    app.add_snippet_btn = create_control(parent, inst, w!("BUTTON"), w!("＋ 定型文を追加"), WS_TABSTOP.0, ID_ADD_SNIPPET);
+    app.hint_label = create_control(
+        parent,
+        inst,
+        w!("STATIC"),
+        PCWSTR::null(),
+        SS_LEFT.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0,
+        ID_HINT_LABEL,
+    );
+    app.hint_close = create_control(parent, inst, w!("BUTTON"), w!("×"), WS_TABSTOP.0, ID_HINT_CLOSE);
+
+    // 定型文エディタ（グループ・メモ・本文）。設定画面と同じく全面切替。
+    let ed_group_label = create_control(parent, inst, w!("STATIC"), w!("グループ"), SS_LEFT.0 | SS_CENTERIMAGE.0, ID_ED_GROUP_LABEL);
+    app.ed_group = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32, ID_ED_GROUP);
+    let ed_note_label = create_control(parent, inst, w!("STATIC"), w!("メモ（検索対象）"), SS_LEFT.0 | SS_CENTERIMAGE.0, ID_ED_NOTE_LABEL);
+    app.ed_note = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32, ID_ED_NOTE);
+    let ed_body_label = create_control(parent, inst, w!("STATIC"), w!("本文（{{date}} {{clipboard}} 等のマクロ可）"), SS_LEFT.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0, ID_ED_BODY_LABEL);
+    app.ed_body = create_control(
+        parent,
+        inst,
+        w!("EDIT"),
+        PCWSTR::null(),
+        WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
+        ID_ED_BODY,
+    );
+    let ed_save = create_control(parent, inst, w!("BUTTON"), w!("定型文を保存 (Ctrl+Enter)"), WS_TABSTOP.0, ID_ED_SAVE);
+    let ed_cancel = create_control(parent, inst, w!("BUTTON"), w!("編集をやめる (Esc)"), WS_TABSTOP.0, ID_ED_CANCEL);
+    app.ed_delete = create_control(parent, inst, w!("BUTTON"), w!("定型文を削除"), WS_TABSTOP.0, ID_ED_DELETE);
+    app.ed_controls = vec![
+        ed_group_label, app.ed_group, ed_note_label, app.ed_note, ed_body_label,
+        app.ed_body, ed_save, ed_cancel, app.ed_delete,
+    ];
+
+    // パスフレーズ入力（バックアップ用）。空なら平文で書き出す。
+    app.prompt_label = create_control(parent, inst, w!("STATIC"), PCWSTR::null(), SS_LEFT.0 | SS_NOPREFIX.0, ID_PROMPT_LABEL);
+    app.prompt_edit = create_control(
+        parent,
+        inst,
+        w!("EDIT"),
+        PCWSTR::null(),
+        WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
+        ID_PROMPT_EDIT,
+    );
+    let prompt_ok = create_control(parent, inst, w!("BUTTON"), w!("決定 (Enter)"), WS_TABSTOP.0, ID_PROMPT_OK);
+    let prompt_cancel = create_control(parent, inst, w!("BUTTON"), w!("やめる (Esc)"), WS_TABSTOP.0, ID_PROMPT_CANCEL);
+    app.prompt_controls = vec![app.prompt_label, app.prompt_edit, prompt_ok, prompt_cancel];
 
     // 設定画面（文字のみ）。set_controls の並びは layout_settings と対応させる:
     // [paused, autopaste, autostart, double_ctrl, plain, position, hotkey,
@@ -2860,6 +3767,9 @@ unsafe fn create_controls(parent: HWND) -> bool {
             | ES_WANTRETURN as u32,
         ID_SET_APP_RULES,
     );
+    let set_backup_export = create_control(parent, inst, w!("BUTTON"), w!("バックアップを書き出す"), WS_TABSTOP.0, ID_SET_BACKUP_EXPORT);
+    let set_backup_import = create_control(parent, inst, w!("BUTTON"), w!("バックアップを読み込む"), WS_TABSTOP.0, ID_SET_BACKUP_IMPORT);
+    let set_update_check = create_control(parent, inst, w!("BUTTON"), w!("更新を確認する"), WS_TABSTOP.0, ID_SET_UPDATE_CHECK);
     app.set_controls = vec![
         app.set_paused,
         app.set_autopaste,
@@ -2878,6 +3788,9 @@ unsafe fn create_controls(parent: HWND) -> bool {
         app_label,
         app.set_patterns,
         app.set_app_rules,
+        set_backup_export,
+        set_backup_import,
+        set_update_check,
     ];
 
     if app.edit.0.is_null() || app.list.0.is_null() {
@@ -2886,6 +3799,12 @@ unsafe fn create_controls(parent: HWND) -> bool {
     subclass(app.edit);
     subclass(app.list);
     for hwnd in app.set_controls.clone() {
+        subclass(hwnd);
+    }
+    for hwnd in app.ed_controls.clone() {
+        subclass(hwnd);
+    }
+    for hwnd in app.prompt_controls.clone() {
         subclass(hwnd);
     }
     SendMessageW(
@@ -3054,6 +3973,33 @@ unsafe fn on_command(parent: HWND, id: i32, code: u32) {
             sync_settings_controls(parent);
         }
         (ID_SET_CLOSE, BN_CLICKED) => set_show_settings(parent, false),
+        (ID_SET_BACKUP_EXPORT, BN_CLICKED) => start_backup_export(parent),
+        (ID_SET_BACKUP_IMPORT, BN_CLICKED) => start_backup_import(parent),
+        (ID_SET_UPDATE_CHECK, BN_CLICKED) => {
+            if let Some(info) = &(*app_ptr(parent)).update_info {
+                let info = info.clone();
+                let _ = update::open_releases_page(&info);
+            } else {
+                start_update_check(parent, true);
+            }
+        }
+        (ID_ADD_SNIPPET, BN_CLICKED) => open_editor(parent, None),
+        (ID_HINT_CLOSE, BN_CLICKED) => {
+            let app = &mut *app_ptr(parent);
+            if let Some(ctx) = app.active_hint.take() {
+                app.seen_hints.insert(ctx);
+                save_settings(parent);
+            }
+            update_bars(parent);
+        }
+        (ID_ED_SAVE, BN_CLICKED) => save_editor(parent),
+        (ID_ED_CANCEL, BN_CLICKED) => close_editor(parent, false),
+        (ID_ED_DELETE, BN_CLICKED) => delete_editor_item(parent),
+        (ID_PROMPT_OK, BN_CLICKED) => confirm_prompt(parent),
+        (ID_PROMPT_CANCEL, BN_CLICKED) => {
+            hide_prompt(parent);
+            flash(parent, "取り消しました");
+        }
         (ID_SET_PATTERNS, EN_CHANGE) | (ID_SET_APP_RULES, EN_CHANGE) => {
             // 入力中も即効かせる（保存は設定を閉じるとき）
             let app = &*app_ptr(parent);
@@ -3161,7 +4107,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             for control in app.set_controls.clone() {
                 show(control, false);
             }
+            for control in app.ed_controls.clone() {
+                show(control, false);
+            }
+            for control in app.prompt_controls.clone() {
+                show(control, false);
+            }
+            show(app.add_snippet_btn, false);
+            show(app.hint_label, false);
+            show(app.hint_close, false);
+            load_hints(hwnd);
             load_history(hwnd);
+            // GUI-CLI同期: 履歴・設定ファイルの変化を1秒ごとに確認
+            app.sync_stamp = sync::history_stamp();
+            app.settings_stamp = settings_file_stamp();
+            let _ = SetTimer(Some(hwnd), TIMER_SYNC, 1000, None);
+            // 更新確認は1日1回まで（別スレッド）
+            if let Ok(dir) = storage::app_data_dir() {
+                let state = update::UpdateState::load(&dir.join("update-state.json"));
+                if state.should_check(now_ms() as i64) {
+                    start_update_check(hwnd, false);
+                }
+            }
             refilter(hwnd);
             layout(hwnd);
             // 起動時点で入っている分も1回拾う（コピー元不明として素通し）
@@ -3233,6 +4200,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam.0 == TIMER_SAVE {
                 let _ = KillTimer(Some(hwnd), TIMER_SAVE);
                 save_history_now(hwnd, false);
+            } else if wparam.0 == TIMER_SYNC {
+                check_external_history_change(hwnd);
             } else if wparam.0 == TIMER_NOTICE {
                 let _ = KillTimer(Some(hwnd), TIMER_NOTICE);
                 (*app_ptr(hwnd)).notice.clear();
@@ -3258,6 +4227,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         hook::WM_APP_FIFO_STOP => {
             end_queue(hwnd, Some("FIFO/LIFOを終了しました"));
+            LRESULT(0)
+        }
+        WM_APP_SYNC_STAMP => {
+            // LPARAM = Box<Option<MergedSaveOutcome>>（非同期保存の完了通知）
+            let outcome = if lparam.0 != 0 {
+                *Box::from_raw(lparam.0 as *mut Option<sync::MergedSaveOutcome>)
+            } else {
+                None
+            };
+            on_history_saved(hwnd, outcome);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_RESULT => {
+            on_update_result(hwnd, lparam);
             LRESULT(0)
         }
         hook::WM_APP_TRAY => {
@@ -3385,15 +4368,22 @@ fn main() -> Result<()> {
         let _ = InitCommonControlsEx(&icc);
 
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: CLASS_NAME,
+            hIcon: pita_native_win32::icon::shared_icon(
+                pita_native_win32::icon::IconSize::Large32,
+            ),
+            hIconSm: pita_native_win32::icon::shared_icon(
+                pita_native_win32::icon::IconSize::Small16,
+            ),
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 {
+        if RegisterClassExW(&wc) == 0 {
             return Err(Error::from_thread());
         }
 

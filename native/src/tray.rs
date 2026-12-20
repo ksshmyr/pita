@@ -12,8 +12,8 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
+    SetForegroundWindow, TrackPopupMenu, MF_CHECKED, MF_SEPARATOR,
     MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
@@ -44,9 +44,10 @@ fn make_data(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
         uID: TRAY_UID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        // TODO: 専用アイコン（.ico リソース）を用意したら差し替える。
-        // 現状はシステム標準アイコンで常駐だけ成立させる。
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or(HICON::default()),
+        // 専用アイコン（コード生成、キャッシュ済みで解放不要）
+        hIcon: pita_native_win32::icon::shared_icon(
+            pita_native_win32::icon::IconSize::Small16,
+        ),
         ..Default::default()
     };
     let tip: Vec<u16> = tip_text(paused).encode_utf16().collect();

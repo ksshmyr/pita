@@ -15,20 +15,17 @@ Ditto のコマンドラインオプション、CopyQ の CLI
 
 - **実装済み**: 本書のコマンド一式。`core/`（履歴・検索・除外・定型文CSV・
   FIFO）と `storage.rs`（DPAPI保存）に接続済みで、履歴ファイルは GUI と共有する。
-- **検証済み**: `cargo test --lib cli::` 23件通過（Linux）、
-  `cargo check --target x86_64-pc-windows-msvc --lib` 通過
-  （CLI実装直後には `--all-targets` も通過していたが、その後 main.rs 側の
-  編集中コードで bin が一時的に壊れている。CLI とは無関係）。
-  （同日時点の `cargo test --lib` 全体では他担当の backup/update で2件失敗中。
-  こちらも CLI とは無関係。）
-- **未接続**: `main.rs` からの呼び出し。接続点は `cli.rs` 冒頭の TODO に明示した。
-  特に release ビルドはコンソールを持たない（`windows_subsystem = "windows"`）
-  ため、`AttachConsole(ATTACH_PARENT_PROCESS)` か別 exe（`pita-cli.exe`）の
-  どちらかが必要。あわせて、GUI常駐プロセスのメモリ内履歴と CLI のファイル
-  書き込みの同期（IPC かファイル監視）も接続時の判断事項。
-- **未対応**: ユーザー除外パターン（設定の `exclude_patterns`）の CLI 適用と、
-  `pause`/`resume` の設定（レジストリ）との一本化。`settings.rs` が main.rs 側
-  モジュールのため lib から触れない。lib へ移ったら寄せる（cli.rs 冒頭TODO）。
+  `main.rs` からも接続済み（AttachConsole方式でコンソールへ出力）。
+- **GUI-CLI同期**: 保存は `sync.rs` の三方マージ経由。CLI 実行中に GUI が
+  保存していても上書きせずマージする。常駐 GUI 側も世代番号サイドカー＋
+  ファイルスタンプで CLI の変更を検知して取り込む。
+- **設定統合**: `pause`/`resume` とユーザー除外パターンは GUI と共有する
+  `settings.json`（`settings.rs`）を読み書きする。常駐 GUI は定期再読込で
+  pause の変更を取り込む。旧 `cli-state.json` の `paused` は settings.json が
+  無い場合の移行値として読む。
+- **検証済み**: `cargo test --lib` 292件通過（Linux、2026-12-20）、
+  `cargo check --target x86_64-pc-windows-msvc --all-targets` 通過。
+  Windows実機でのコンソール出力・GUIとの同時動作は未検証。
 
 ## 使い方
 
@@ -53,8 +50,11 @@ pita [--json] [--data <path>] <コマンド> [引数]
 - 履歴・定型文: `%APPDATA%\com.ksshmyr.pita\history.dpapi`
   （Windows では DPAPI 暗号化。Tauri版・GUI と同じ場所・同じ形式）。
   非 Windows では DPAPI が無いため素通し（開発・テスト用）。
-- CLI固有の状態（一時停止・FIFO/LIFOキュー）: 同じフォルダの `cli-state.json`。
+- 一時停止・除外パターン: 同じフォルダの `settings.json`（GUIと共有）。
+  `--data` 指定時は `<履歴パス>.settings.json`。
+- CLI固有の状態（FIFO/LIFOキュー）: 同じフォルダの `cli-state.json`。
   `--data` 指定時は `<履歴パス>.cli-state.json`。
+- 同期用サイドカー: `<履歴パス>.sync.json`（世代番号・書き手のみ。本文なし）。
 
 ## コマンド一覧
 
@@ -134,7 +134,7 @@ secret除外を適用しない（Tauri版 `createSnippet` と同じ）。履歴�
 
 | コマンド | 意味 |
 |---|---|
-| `pause` / `resume` | 監視の一時停止・再開（現状は CLI状態ファイル側。設定との一本化は未対応） |
+| `pause` / `resume` | 監視の一時停止・再開（settings.jsonへ書き、GUIと共有） |
 | `status` | バージョン・一時停止・件数・キュー・ファイルパス |
 | `version` / `help` | バージョン / コマンド一覧 |
 
@@ -194,7 +194,7 @@ secret除外を適用しない（Tauri版 `createSnippet` と同じ）。履歴�
 | `fifo next` / `fifo undo` | `item`, `queue`（進めた／戻した後の状態） |
 | `fifo stop` | `stopped:true`, `discarded` |
 | `pause` / `resume` | `paused` |
-| `status` | `version`, `paused`, `history_count`, `template_count`, `queue`, `history_path`, `state_path` |
+| `status` | `version`, `paused`, `history_count`, `template_count`, `queue`, `history_path`, `settings_path`, `state_path` |
 | `version` | `name:"pita"`, `version` |
 | `help` | `help`（一覧テキスト） |
 

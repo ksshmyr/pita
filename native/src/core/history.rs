@@ -204,29 +204,58 @@ pub fn add_to_history(items: &[HistoryItem], text: &str, now: i64) -> Vec<Histor
 }
 
 // NFKCで全角英数字・半角カナ等の表記ゆれを吸収する
-fn normalize_for_search(value: &str) -> String {
+pub fn normalize_for_search(value: &str) -> String {
     value.nfkc().collect::<String>().to_lowercase()
+}
+
+/// 検索クエリを NFKC 正規化して空白区切りのキーワード列にする。
+/// シェル側の検索（model）もこれを通し、CLI/core と判定を一致させる。
+pub fn search_keywords(query: &str) -> Vec<String> {
+    normalize_for_search(query)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// 1件が検索キーワード（AND）に当たるか。本文に加えて定型文のメモと
+/// グループ名、画像の「画像 image」ラベルも検索対象にする。
+pub fn matches_search(
+    text: &str,
+    note: Option<&str>,
+    group: Option<&str>,
+    is_image: bool,
+    keywords: &[String],
+) -> bool {
+    if keywords.is_empty() {
+        return true;
+    }
+    let haystack = normalize_for_search(&format!(
+        "{}\n{}\n{}\n{}",
+        text,
+        if is_image { "画像 image" } else { "" },
+        note.unwrap_or(""),
+        group.unwrap_or(""),
+    ));
+    keywords.iter().all(|keyword| haystack.contains(keyword.as_str()))
 }
 
 /// インクリメンタル検索。大文字小文字を区別せず、空白区切りはAND条件。
 /// 本文に加えて定型文のメモとグループ名も検索対象にする。
 pub fn search_history(items: &[HistoryItem], query: &str) -> Vec<HistoryItem> {
-    let normalized_query = normalize_for_search(query);
-    let keywords: Vec<&str> = normalized_query.split_whitespace().collect();
+    let keywords = search_keywords(query);
     if keywords.is_empty() {
         return items.to_vec();
     }
     items
         .iter()
         .filter(|item| {
-            let haystack = normalize_for_search(&format!(
-                "{}\n{}\n{}\n{}",
-                item.text,
-                if item.is_image() { "画像 image" } else { "" },
-                item.note.as_deref().unwrap_or(""),
-                item.group.as_deref().unwrap_or(""),
-            ));
-            keywords.iter().all(|keyword| haystack.contains(keyword))
+            matches_search(
+                &item.text,
+                item.note.as_deref(),
+                item.group.as_deref(),
+                item.is_image(),
+                &keywords,
+            )
         })
         .cloned()
         .collect()

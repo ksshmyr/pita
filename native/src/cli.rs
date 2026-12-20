@@ -29,10 +29,9 @@
 //!   1. CLI 判定が真のとき `AttachConsole(ATTACH_PARENT_PROCESS)` して
 //!      標準ハンドルを付け直す（単一 exe のまま。クリボー/Ditto 方式に近い）。
 //!   2. コンソールサブシステムの別 exe（`pita-cli.exe`）を分ける。
-//! また GUI 常駐プロセスがメモリ内に履歴を持つ場合、CLI がファイルへ書いた
-//! 変更は常駐側に即時反映されない（逆も同様で、常駐側の保存で CLI の変更が
-//! 上書きされ得る）。常駐側への IPC（名前付きパイプ等）か、ファイル変更の
-//! 監視・再読込が要る。これも接続時の判断事項。
+//! GUI 常駐との同期は `crate::sync`（世代番号サイドカー＋ファイルスタンプ＋
+//! 三方マージ）で行う。CLI の保存は `save_history_merged` 経由で、実行中に
+//! GUI が保存していても上書きせずマージする。
 //!
 //! # データの置き場所
 //!
@@ -41,13 +40,12 @@
 //!   Tauri版と同形式）。`--data <path>` / 環境変数 `PITA_DATA_FILE` で
 //!   履歴ファイルのパスを差し替えられる（テスト・エージェントの隔離用）。
 //!   非 Windows では DPAPI が無いため素通し（開発・テスト用。実運用は Windows）。
-//! - CLI 固有の状態（一時停止・FIFO/LIFOキュー）: 履歴ファイルと同じフォルダの
+//! - 一時停止・除外パターンは GUI と共有する `settings.json`
+//!   （`crate::settings`）が唯一の真実。`pause`/`resume` はそこへ書き、
+//!   `add` の除外判定もユーザー除外パターンを含めて行う。
+//! - CLI 固有の状態（FIFO/LIFOキュー）だけ履歴ファイルと同じフォルダの
 //!   `cli-state.json`（`--data` 指定時は `<履歴パス>.cli-state.json`）。
-//!   TODO(settings接続): 一時停止は本来 `settings.rs` の `Settings::paused`
-//!   （レジストリ）と一本化すべきだが、settings は現在 main.rs 側のモジュールで
-//!   lib から触れない。lib へ移ったら `pause`/`resume`/`status` と、
-//!   secret除外のユーザー除外パターン（`exclude_patterns` / `pattern_plain`）を
-//!   そちらへ寄せる。現状の CLI `add` の除外判定は既定ヒューリスティックのみ。
+//!   旧 cli-state.json の `paused` は settings.json が無い場合の移行値として読む。
 //!
 //! # 出力と終了コード
 //!
@@ -65,7 +63,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::core::exclude::{check_excluded, PatternMode};
+use crate::core::exclude::check_excluded;
 use crate::core::fifo::{FifoQueue, QueueMode};
 use crate::core::history::{
     add_to_history, remove_from_history, search_history, sort_history, HistoryItem, SortMode,
@@ -75,7 +73,9 @@ use crate::core::templates::{
     create_snippet, decode_csv_bytes, import_templates, parse_templates_csv, templates_to_csv,
     SnippetDraft,
 };
+use crate::settings::Settings;
 use crate::storage;
+use crate::sync;
 
 /// 終了コード: 成功。
 pub const EXIT_OK: i32 = 0;
@@ -104,11 +104,14 @@ fn now_ms() -> i64 {
 struct CliState {
     paused: bool,
     queue: Option<FifoQueue>,
+    /// settings.json の読み取り値（除外パターン判定用）。
+    settings: Settings,
 }
 
 struct Paths {
     history: PathBuf,
     state: PathBuf,
+    settings: PathBuf,
 }
 
 fn resolve_paths(data_override: Option<PathBuf>) -> Result<Paths, CliError> {
@@ -122,7 +125,13 @@ fn resolve_paths(data_override: Option<PathBuf>) -> Result<Paths, CliError> {
         Some(history) => {
             let mut state = history.clone().into_os_string();
             state.push(".cli-state.json");
-            Ok(Paths { history, state: PathBuf::from(state) })
+            let mut settings = history.clone().into_os_string();
+            settings.push(".settings.json");
+            Ok(Paths {
+                history,
+                state: PathBuf::from(state),
+                settings: PathBuf::from(settings),
+            })
         }
         None => {
             let history = storage::history_file_path().map_err(|e| {
@@ -132,7 +141,13 @@ fn resolve_paths(data_override: Option<PathBuf>) -> Result<Paths, CliError> {
                 .parent()
                 .map(|dir| dir.join("cli-state.json"))
                 .unwrap_or_else(|| PathBuf::from("cli-state.json"));
-            Ok(Paths { history, state })
+            let settings = crate::settings::settings_file_path().unwrap_or_else(|_| {
+                history
+                    .parent()
+                    .map(|dir| dir.join(crate::settings::SETTINGS_FILE_NAME))
+                    .unwrap_or_else(|| PathBuf::from(crate::settings::SETTINGS_FILE_NAME))
+            });
+            Ok(Paths { history, state, settings })
         }
     }
 }
@@ -156,35 +171,54 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(data.to_vec())
 }
 
-fn load_history(paths: &Paths) -> Result<Vec<HistoryItem>, CliError> {
-    storage::load_history_with(&paths.history, None, protect, unprotect)
-        .map(|outcome| outcome.items)
-        .map_err(|e| {
-            CliError::error(
-                "store_error",
-                format!(
-                    "履歴を読めません（{}）: {e}。上書きせずに止めます",
-                    paths.history.display()
-                ),
-            )
-        })
+fn load_history(paths: &Paths) -> Result<sync::SyncedLoad, CliError> {
+    sync::load_history_synced(&paths.history, protect, unprotect).map_err(|e| {
+        CliError::error(
+            "store_error",
+            format!(
+                "履歴を読めません（{}）: {e}。上書きせずに止めます",
+                paths.history.display()
+            ),
+        )
+    })
 }
 
-fn save_history(paths: &Paths, items: &[HistoryItem]) -> Result<(), CliError> {
-    storage::save_history_with(&paths.history, items, protect)
-        .map(|_| ())
-        .map_err(|e| {
-            CliError::error(
-                "io_error",
-                format!("履歴を保存できません（{}）: {e}", paths.history.display()),
-            )
-        })
+/// GUI と競合しても上書きしない保存（sync の三方マージ経由）。
+fn save_history(
+    paths: &Paths,
+    base: &[HistoryItem],
+    base_stamp: Option<&sync::FileStamp>,
+    items: &[HistoryItem],
+) -> Result<(), CliError> {
+    sync::save_history_merged(
+        &paths.history,
+        base,
+        base_stamp,
+        items,
+        sync::WRITER_CLI,
+        protect,
+        unprotect,
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        CliError::error(
+            "io_error",
+            format!("履歴を保存できません（{}）: {e}", paths.history.display()),
+        )
+    })
 }
 
 fn load_state(paths: &Paths) -> Result<CliState, CliError> {
     let text = match std::fs::read_to_string(&paths.state) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CliState::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let settings = load_settings(paths);
+            return Ok(CliState {
+                paused: settings.paused,
+                queue: None,
+                settings,
+            });
+        }
         Err(e) => {
             return Err(CliError::error(
                 "io_error",
@@ -216,13 +250,37 @@ fn load_state(paths: &Paths) -> Result<CliState, CliError> {
             .min(items.len() as u64) as usize;
         Some(FifoQueue { items, index, mode })
     });
-    Ok(CliState {
-        paused: value.get("paused").and_then(Value::as_bool).unwrap_or(false),
-        queue,
-    })
+    let legacy_paused = value.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    let mut settings = load_settings(paths);
+    // settings.json があればそちらが真実。無ければ旧 cli-state の値を移行値にする
+    let paused = if paths.settings.exists() {
+        settings.paused
+    } else {
+        settings.paused = legacy_paused;
+        legacy_paused
+    };
+    Ok(CliState { paused, queue, settings })
+}
+
+fn load_settings(paths: &Paths) -> Settings {
+    // 壊れている場合は既定値（保存時に .corrupt.bak へ退避される）
+    Settings::load_from(&paths.settings)
 }
 
 fn save_state(paths: &Paths, state: &CliState) -> Result<(), CliError> {
+    // 一時停止は settings.json へ（GUI と共有）。他の設定項目は
+    // 現在のファイル内容を読み直してから paused だけ差し替える
+    // （GUI が並行して変えた項目を巻き戻さないため）。
+    let mut settings = load_settings(paths);
+    if settings.paused != state.paused || !paths.settings.exists() {
+        settings.paused = state.paused;
+        settings.save_to(&paths.settings).map_err(|e| {
+            CliError::error(
+                "io_error",
+                format!("設定を保存できません（{}）: {e}", paths.settings.display()),
+            )
+        })?;
+    }
     if let Some(parent) = paths.state.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -974,11 +1032,14 @@ fn execute(parsed: &Parsed, stdin_text: &str) -> Result<Reply, CliError> {
         _ => {}
     }
     let paths = resolve_paths(parsed.data.clone())?;
-    let mut history = load_history(&paths)?;
+    let loaded = load_history(&paths)?;
+    let base = loaded.items.clone();
+    let base_stamp = loaded.stamp.clone();
+    let mut history = loaded.items;
     let mut state = load_state(&paths)?;
     let reply = execute_with(&parsed.command, &paths, &mut history, &mut state, stdin_text)?;
     if reply.save_history {
-        save_history(&paths, &history)?;
+        save_history(&paths, &base, base_stamp.as_ref(), &history)?;
     }
     if reply.save_state {
         save_state(&paths, &state)?;
@@ -1009,6 +1070,7 @@ fn execute_with(
                     None => "キュー: なし".to_string(),
                 },
                 format!("履歴ファイル: {}", paths.history.display()),
+                format!("設定ファイル: {}", paths.settings.display()),
                 format!("CLI状態ファイル: {}", paths.state.display()),
             ]
             .join("\n");
@@ -1023,6 +1085,7 @@ fn execute_with(
                         state.queue.as_ref().map(queue_status_json).unwrap_or(Value::Null),
                     ),
                     ("history_path", json!(paths.history.display().to_string())),
+                    ("settings_path", json!(paths.settings.display().to_string())),
                     ("state_path", json!(paths.state.display().to_string())),
                 ],
                 human,
@@ -1277,8 +1340,9 @@ fn add_history(
     force: bool,
 ) -> Result<Reply, CliError> {
     // secret除外は force でも迂回できない（記録しないことが仕様）。
-    // ユーザー除外パターンは settings 接続まで未対応（モジュール冒頭のTODO）。
-    let decision = check_excluded(text, &[], PatternMode::Plain);
+    // ユーザー除外パターンは settings.json（GUI と共有）から読む。
+    let patterns = state.settings.exclude_pattern_list();
+    let decision = check_excluded(text, &patterns, state.settings.pattern_mode());
     if decision.excluded {
         let reason = decision.reason.map(|r| r.as_str()).unwrap_or("empty");
         return Ok(Reply::read_only(
@@ -1626,9 +1690,11 @@ mod tests {
 
     fn cleanup(data: &PathBuf) {
         let _ = std::fs::remove_file(data);
-        let mut state = data.clone().into_os_string();
-        state.push(".cli-state.json");
-        let _ = std::fs::remove_file(PathBuf::from(state));
+        for suffix in [".cli-state.json", ".settings.json", ".sync.json"] {
+            let mut path = data.clone().into_os_string();
+            path.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(path));
+        }
     }
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -1875,7 +1941,7 @@ mod tests {
             "お世話になっております。ご確認よろしくお願いいたします。",
             "090-0000-0000",
         ] {
-            let decision = check_excluded(text, &[], PatternMode::Plain);
+            let decision = check_excluded(text, &[], crate::core::exclude::PatternMode::Plain);
             assert!(!decision.excluded, "text={text}");
         }
     }

@@ -27,6 +27,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemServices", # SS_* 定数がここにある (windows-rs の配置の都合)
     "Win32_System_Threading",      # 単一起動ミューテックス・コピー元プロセス名
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs", # バックアップのファイル選択ダイアログ
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",              # トレイ (Shell_NotifyIconW)

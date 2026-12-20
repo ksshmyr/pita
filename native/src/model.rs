@@ -18,6 +18,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use crate::core::history::{normalize_for_search, search_keywords};
+
 pub const MAX_HISTORY: usize = 10_000;
 pub const MAX_IMAGES: usize = 20;
 /// 一度にリストへ載せる上限。履歴10,000件を全部 ListBox に入れると
@@ -34,6 +36,9 @@ pub enum ItemKind {
 #[derive(Clone, Debug)]
 pub struct Item {
     pub id: u64,
+    /// 保存形式（HistoryItem.id）の文字列ID。CLI/GUI同期で項目を特定する
+    /// ための安定IDで、再保存や再コピーで変えない。空なら保存時に振る。
+    pub storage_id: String,
     pub kind: ItemKind,
     /// テキスト本文。画像では空。
     pub text: String,
@@ -55,6 +60,7 @@ impl Item {
     pub fn text_item(id: u64, text: String, now_ms: u64) -> Self {
         Self {
             id,
+            storage_id: String::new(),
             kind: ItemKind::Text,
             text,
             dib: Vec::new(),
@@ -79,6 +85,7 @@ impl Item {
     ) -> Self {
         Self {
             id,
+            storage_id: String::new(),
             kind: ItemKind::Image,
             text: String::new(),
             dib,
@@ -148,6 +155,10 @@ impl SortMode {
 pub struct History {
     pub items: Vec<Item>,
     next_id: u64,
+    /// NFKC正規化済み検索対象のキャッシュ（id → (内容ハッシュ, 正規化文字列)）。
+    /// キー入力のたびに10,000件を正規化し直さないため。内容が変われば
+    /// ハッシュ不一致で作り直す。
+    search_cache: std::cell::RefCell<std::collections::HashMap<u64, (u64, String)>>,
 }
 
 impl Default for History {
@@ -155,6 +166,7 @@ impl Default for History {
         Self {
             items: Vec::new(),
             next_id: 1,
+            search_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -207,8 +219,9 @@ impl History {
             return Some(id);
         }
         let id = self.next_id();
-        self.items
-            .insert(0, Item::text_item(id, text.to_string(), now_ms));
+        let mut item = Item::text_item(id, text.to_string(), now_ms);
+        item.storage_id = format!("{now_ms}-{id}");
+        self.items.insert(0, item);
         self.trim();
         Some(id)
     }
@@ -240,6 +253,7 @@ impl History {
             return Some(id);
         }
         probe.id = self.next_id();
+        probe.storage_id = format!("{}-{}", now_ms, probe.id);
         let id = probe.id;
         self.items.insert(0, probe);
         self.trim();
@@ -270,8 +284,41 @@ impl History {
         Some(item.pinned)
     }
 
-    /// 表示用の一覧（id 列）。並び替え→検索（空白区切り AND・大小無視）→上限。
-    /// TODO(core接続): NFKC 正規化・かな同一視等は core の検索に寄せる。
+    fn item_matches(&self, item: &Item, keywords: &[String]) -> bool {
+        if keywords.is_empty() {
+            return true;
+        }
+        let mut hasher = DefaultHasher::new();
+        item.text.hash(&mut hasher);
+        item.note.hash(&mut hasher);
+        item.group.hash(&mut hasher);
+        (item.kind == ItemKind::Image).hash(&mut hasher);
+        let hash = hasher.finish();
+        let haystack = {
+            let mut cache = self.search_cache.borrow_mut();
+            match cache.get(&item.id) {
+                Some((cached_hash, text)) if *cached_hash == hash => text.clone(),
+                _ => {
+                    let text = normalize_for_search(&format!(
+                        "{}\n{}\n{}\n{}",
+                        item.text,
+                        if item.kind == ItemKind::Image {
+                            "画像 image"
+                        } else {
+                            ""
+                        },
+                        item.note,
+                        item.group,
+                    ));
+                    cache.insert(item.id, (hash, text.clone()));
+                    text
+                }
+            }
+        };
+        keywords.iter().all(|k| haystack.contains(k.as_str()))
+    }
+
+    /// 表示用の一覧（id 列）。並び替え→検索（core の NFKC 正規化・空白区切り AND）→上限。
     pub fn visible_ids(&self, mode: SortMode, query: &str) -> Vec<u64> {
         let mut ordered: Vec<&Item> = match mode {
             SortMode::Snippets => {
@@ -301,27 +348,9 @@ impl History {
                 pinned.into_iter().chain(rest).collect()
             }
         };
-        let keywords: Vec<String> = query
-            .to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
+        let keywords = search_keywords(query);
         if !keywords.is_empty() {
-            ordered.retain(|item| {
-                let hay = format!(
-                    "{}\n{}\n{}\n{}",
-                    item.text,
-                    if item.kind == ItemKind::Image {
-                        "画像 image"
-                    } else {
-                        ""
-                    },
-                    item.note,
-                    item.group
-                )
-                .to_lowercase();
-                keywords.iter().all(|k| hay.contains(k.as_str()))
-            });
+            ordered.retain(|item| self.item_matches(item, &keywords));
         }
         ordered
             .into_iter()
@@ -332,33 +361,12 @@ impl History {
 
     pub fn filtered_count(&self, mode: SortMode, query: &str) -> usize {
         // 上限で切る前の件数（フッタ表示用）。visible_ids と同じ条件で数える。
-        // 件数が多いときの二重走査は許容（検索はキー入力ごとだが単純な部分一致）。
-        let keywords: Vec<String> = query
-            .to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
+        // 件数が多いときの二重走査は許容（検索はキー入力ごとだが単純な走査）。
+        let keywords = search_keywords(query);
         self.items
             .iter()
             .filter(|item| mode != SortMode::Snippets || item.pinned)
-            .filter(|item| {
-                if keywords.is_empty() {
-                    return true;
-                }
-                let hay = format!(
-                    "{}\n{}\n{}\n{}",
-                    item.text,
-                    if item.kind == ItemKind::Image {
-                        "画像 image"
-                    } else {
-                        ""
-                    },
-                    item.note,
-                    item.group
-                )
-                .to_lowercase();
-                keywords.iter().all(|k| hay.contains(k.as_str()))
-            })
+            .filter(|item| self.item_matches(item, &keywords))
             .count()
     }
 }
@@ -551,5 +559,69 @@ pub fn format_relative_time(timestamp_ms: u64, now_ms: u64) -> String {
     } else {
         // 日付変換は core 接続後に寄せる。ここでは日数で出す。
         format!("{}日前", minutes / (60 * 24))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history_with(texts: &[&str]) -> History {
+        let mut history = History::default();
+        for (i, text) in texts.iter().enumerate() {
+            history.add_text(text, 1_000 + i as u64);
+        }
+        history
+    }
+
+    #[test]
+    fn search_absorbs_fullwidth_and_halfwidth_variants() {
+        // シェル検索も core と同じ NFKC 正規化を通す（全角⇔半角・半角カナ）
+        let history = history_with(&["ABC会議メモ", "カタカナのメモ", "関係ない"]);
+        assert_eq!(
+            history.visible_ids(SortMode::Recent, "ａｂｃ").len(),
+            1,
+            "全角小文字クエリで半角大文字本文に当たる"
+        );
+        assert_eq!(
+            history.visible_ids(SortMode::Recent, "ｶﾀｶﾅ").len(),
+            1,
+            "半角カナクエリで全角カナ本文に当たる"
+        );
+        assert_eq!(history.filtered_count(SortMode::Recent, "ＡＢＣ"), 1);
+    }
+
+    #[test]
+    fn search_matches_note_group_and_image_label() {
+        let mut history = history_with(&["本文だけ"]);
+        history.items[0].pinned = true;
+        history.items[0].group = "連絡".into();
+        history.items[0].note = "朝の挨拶".into();
+        assert_eq!(history.visible_ids(SortMode::Snippets, "連絡").len(), 1);
+        assert_eq!(history.visible_ids(SortMode::Snippets, "挨拶").len(), 1);
+        history.add_image(vec![1, 2, 3], 8, 10, 10, 2_000);
+        assert_eq!(history.visible_ids(SortMode::Recent, "画像").len(), 1);
+        assert_eq!(history.visible_ids(SortMode::Recent, "image").len(), 1);
+    }
+
+    #[test]
+    fn search_cache_follows_edits() {
+        let mut history = history_with(&["古い本文"]);
+        assert_eq!(history.visible_ids(SortMode::Recent, "古い").len(), 1);
+        history.items[0].text = "新しい本文".into();
+        assert_eq!(history.visible_ids(SortMode::Recent, "古い").len(), 0);
+        assert_eq!(history.visible_ids(SortMode::Recent, "新しい").len(), 1);
+    }
+
+    #[test]
+    fn new_items_get_stable_storage_id() {
+        let mut history = History::default();
+        let id = history.add_text("保存ID", 1_700_000_000_000).unwrap();
+        let item = history.get(id).unwrap();
+        assert_eq!(item.storage_id, format!("1700000000000-{id}"));
+        // 再コピーで先頭へ移っても保存IDは変わらない（CLIのidが安定する）
+        history.add_text("別の本文", 1_700_000_001_000);
+        history.add_text("保存ID", 1_700_000_002_000);
+        assert_eq!(history.items[0].storage_id, format!("1700000000000-{id}"));
     }
 }
