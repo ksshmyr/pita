@@ -368,6 +368,14 @@ enum Command {
     TemplatesImport { path: String },
     TemplatesExport { path: Option<String> },
     Queue { mode: QueueMode, action: QueueAction },
+    Autostart { action: AutostartAction },
+}
+
+#[derive(Debug, PartialEq)]
+enum AutostartAction {
+    Status,
+    Enable,
+    Disable,
 }
 
 impl Command {
@@ -391,6 +399,11 @@ impl Command {
             Command::TemplatesDelete { .. } => "templates delete",
             Command::TemplatesImport { .. } => "templates import",
             Command::TemplatesExport { .. } => "templates export",
+            Command::Autostart { action } => match action {
+                AutostartAction::Status => "autostart status",
+                AutostartAction::Enable => "autostart enable",
+                AutostartAction::Disable => "autostart disable",
+            },
             Command::Queue { mode, action } => match (mode, action) {
                 (QueueMode::Fifo, QueueAction::Start { .. }) => "fifo start",
                 (QueueMode::Fifo, QueueAction::Status) => "fifo status",
@@ -425,7 +438,7 @@ struct Parsed {
 }
 
 /// 既知のコマンド名か（main 側の CLI/GUI 振り分け用）。
-const COMMAND_NAMES: [&str; 16] = [
+const COMMAND_NAMES: [&str; 17] = [
     "list",
     "ls",
     "search",
@@ -442,6 +455,7 @@ const COMMAND_NAMES: [&str; 16] = [
     "pause",
     "resume",
     "status",
+    "autostart",
 ];
 
 /// 引数が CLI 呼び出しかどうか。main 側はこれが真のとき [`run_cli`] へ渡し、
@@ -725,6 +739,21 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
             let mut reader = ArgReader::new(tail);
             expect_no_args(&mut reader, "status")?;
             Ok(Command::Status)
+        }
+        "autostart" => {
+            let mut reader = ArgReader::new(tail);
+            let action = match reader.next().as_deref() {
+                None | Some("status") => AutostartAction::Status,
+                Some("enable") => AutostartAction::Enable,
+                Some("disable") => AutostartAction::Disable,
+                Some(other) => {
+                    return Err(CliError::usage(format!(
+                        "autostart の不明な引数です: {other}（status / enable / disable）"
+                    )));
+                }
+            };
+            expect_no_args(&mut reader, "autostart")?;
+            Ok(Command::Autostart { action })
         }
         other => Err(CliError::usage(format!(
             "不明なコマンドです: {other}。`pita help` で一覧を見られます"
@@ -1029,6 +1058,10 @@ fn execute(parsed: &Parsed, stdin_text: &str) -> Result<Reply, CliError> {
                 format!("pita {}", version()),
             ));
         }
+        Command::Autostart { action } => {
+            // 履歴ファイルには触らない（アンインストール前の解除にも使う）。
+            return execute_autostart(action);
+        }
         _ => {}
     }
     let paths = resolve_paths(parsed.data.clone())?;
@@ -1047,6 +1080,54 @@ fn execute(parsed: &Parsed, stdin_text: &str) -> Result<Reply, CliError> {
     Ok(reply)
 }
 
+fn execute_autostart(action: &AutostartAction) -> Result<Reply, CliError> {
+    let (enabled, human) = match action {
+        AutostartAction::Status => {
+            let enabled = crate::settings::autostart_enabled();
+            (
+                enabled,
+                if enabled {
+                    "自動起動: 有効（既定）".to_string()
+                } else {
+                    "自動起動: 無効".to_string()
+                },
+            )
+        }
+        AutostartAction::Enable => {
+            if !crate::settings::set_autostart(true) {
+                return Err(CliError::error(
+                    "autostart_error",
+                    "自動起動を有効にできませんでした".to_string(),
+                ));
+            }
+            (true, "自動起動を有効にしました".to_string())
+        }
+        AutostartAction::Disable => {
+            if !crate::settings::set_autostart(false) {
+                return Err(CliError::error(
+                    "autostart_error",
+                    "自動起動を無効にできませんでした".to_string(),
+                ));
+            }
+            (false, "自動起動を無効にしました".to_string())
+        }
+    };
+    Ok(Reply::read_only(
+        vec![
+            ("autostart_enabled", json!(enabled)),
+            (
+                "autostart_registered",
+                json!(crate::settings::autostart_registered()),
+            ),
+            (
+                "autostart_configured",
+                json!(crate::settings::autostart_configured()),
+            ),
+        ],
+        human,
+    ))
+}
+
 fn execute_with(
     command: &Command,
     paths: &Paths,
@@ -1055,7 +1136,9 @@ fn execute_with(
     stdin_text: &str,
 ) -> Result<Reply, CliError> {
     match command {
-        Command::Help | Command::Version => unreachable!("execute で処理済み"),
+        Command::Help | Command::Version | Command::Autostart { .. } => {
+            unreachable!("execute で処理済み")
+        }
         Command::Status => {
             let templates = history.iter().filter(|i| i.pinned).count();
             let human = [
@@ -1063,6 +1146,14 @@ fn execute_with(
                 format!(
                     "監視: {}",
                     if state.paused { "一時停止中" } else { "有効" }
+                ),
+                format!(
+                    "自動起動: {}",
+                    if crate::settings::autostart_enabled() {
+                        "有効（既定）"
+                    } else {
+                        "無効"
+                    }
                 ),
                 format!("履歴: {} 件（うち定型文 {} 件）", history.len(), templates),
                 match &state.queue {
@@ -1078,6 +1169,15 @@ fn execute_with(
                 vec![
                     ("version", json!(version())),
                     ("paused", json!(state.paused)),
+                    ("autostart_enabled", json!(crate::settings::autostart_enabled())),
+                    (
+                        "autostart_registered",
+                        json!(crate::settings::autostart_registered())
+                    ),
+                    (
+                        "autostart_configured",
+                        json!(crate::settings::autostart_configured())
+                    ),
                     ("history_count", json!(history.len())),
                     ("template_count", json!(templates)),
                     (
@@ -1579,6 +1679,9 @@ FIFO/LIFO連続貼り付け（lifo も同じ形）:
 
 その他:
   pause / resume       監視の一時停止・再開（add は一時停止中は記録しない）
+  autostart [status|enable|disable]
+                       Windows起動時の自動起動（既定で有効。ポータブル版を
+                       消す前は disable で登録を解除する）
   status               全体の状態
   version              バージョン
   help                 この一覧
@@ -1813,6 +1916,8 @@ mod tests {
             vec!["fifo"],
             vec!["fifo", "bogus"],
             vec!["pause", "extra"],
+            vec!["autostart", "bogus"],
+            vec!["autostart", "enable", "extra"],
         ] {
             let data = temp_data();
             let output = run(&data, &bad);
@@ -1828,10 +1933,36 @@ mod tests {
         assert!(is_cli_invocation(&args(&["--data", "/tmp/x", "fifo", "next"])));
         assert!(is_cli_invocation(&args(&["--help"])));
         assert!(is_cli_invocation(&args(&["--version"])));
+        assert!(is_cli_invocation(&args(&["autostart", "disable"])));
         assert!(!is_cli_invocation(&args(&[])));
         assert!(!is_cli_invocation(&args(&["--json"])));
         assert!(!is_cli_invocation(&args(&["--autostart"])));
         assert!(!is_cli_invocation(&args(&["somefile.txt"])));
+    }
+
+    #[test]
+    fn parse_autostart() {
+        for (args_in, action) in [
+            (vec!["autostart"], AutostartAction::Status),
+            (vec!["autostart", "status"], AutostartAction::Status),
+            (vec!["autostart", "enable"], AutostartAction::Enable),
+            (vec!["autostart", "disable"], AutostartAction::Disable),
+        ] {
+            let parsed = parse_args(&args(&args_in)).unwrap();
+            assert_eq!(parsed.command, Command::Autostart { action });
+        }
+    }
+
+    #[test]
+    fn autostart_status_does_not_touch_history() {
+        // アンインストール前の解除に使うため、履歴ファイルが無くても動く。
+        let data = temp_data();
+        let (code, json) = run_json(&data, &["autostart", "status"]);
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(json["command"], json!("autostart status"));
+        assert!(json["autostart_enabled"].is_boolean());
+        assert!(!data.exists());
+        cleanup(&data);
     }
 
     // ---- 履歴 ----

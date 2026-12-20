@@ -56,6 +56,14 @@
 //! settings.json には入れない。現行 Tauri 版と同じ引数規約で、
 //! 自動起動時はウィンドウを出さず常駐だけする。
 //!
+//! 自動起動は既定で有効。インストーラーが無い native版は初回起動時に
+//! [`ensure_autostart_default`] が登録する。Tauri版インストーラー
+//! （NSIS hooks / MSI fragment）と同じ「既定を適用済み」マーカー
+//! （HKCU\Software\ksshmyr\pita の AutostartConfigured）を使い、
+//! 設定でオフにした選択は再起動・アップグレードでも守る。
+//! タスクマネージャーで無効化された状態（StartupApproved）も
+//! 有効判定に含める（Tauri版プラグインと同じ判定）。
+//!
 //! # モジュール配置について
 //!
 //! lib 側モジュール（`crate::settings`）として GUI・CLI の両方から使う。
@@ -890,6 +898,49 @@ pub fn load_from_registry() -> Option<Settings> {
 
 // ---- 自動起動（Run キー） ----
 
+/// 初回既定の適用判定（Tauri版 src-tauri/src/lib.rs と同じ規則）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AutostartDefaultAction {
+    /// 初回で未登録: 既定として有効化する。
+    Enable,
+    /// 初回だが既に登録済み（Tauri版・手動登録など）: 上書きせずマーカーだけ書く。
+    MarkOnly,
+    /// 適用済み: ユーザーの選択をそのまま守る。
+    Preserve,
+}
+
+pub fn autostart_default_action(configured: bool, registered: bool) -> AutostartDefaultAction {
+    if configured {
+        AutostartDefaultAction::Preserve
+    } else if registered {
+        AutostartDefaultAction::MarkOnly
+    } else {
+        AutostartDefaultAction::Enable
+    }
+}
+
+/// StartupApproved の値が「有効」か。値が無い・短い場合は有効扱い。
+/// 無効化されると末尾8バイトに無効化時刻が入る（Tauri版プラグインと同じ判定）。
+pub fn startup_approved_enabled(bytes: Option<&[u8]>) -> bool {
+    match bytes {
+        None => true,
+        Some(bytes) if bytes.len() < 8 => true,
+        Some(bytes) => bytes.iter().rev().take(8).all(|byte| *byte == 0),
+    }
+}
+
+/// Run キーに登録されているか（StartupApproved の無効化は含まない）。
+#[cfg(windows)]
+pub fn autostart_registered() -> bool {
+    registry::autostart_registered()
+}
+
+#[cfg(not(windows))]
+pub fn autostart_registered() -> bool {
+    false
+}
+
+/// 自動起動が実際に有効か（登録済み かつ タスクマネージャーで無効化されていない）。
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
     registry::autostart_enabled()
@@ -900,6 +951,18 @@ pub fn autostart_enabled() -> bool {
     false
 }
 
+/// 「既定を適用済み」マーカーがあるか。
+#[cfg(windows)]
+pub fn autostart_configured() -> bool {
+    registry::autostart_configured()
+}
+
+#[cfg(not(windows))]
+pub fn autostart_configured() -> bool {
+    true
+}
+
+/// 自動起動の ON/OFF。どちらでもマーカーを書き、選択を固定する。
 #[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> bool {
     registry::set_autostart(enabled)
@@ -910,6 +973,19 @@ pub fn set_autostart(_enabled: bool) -> bool {
     false
 }
 
+/// 初回起動時に自動起動を既定で有効化する。戻り値は適用後の有効状態。
+/// 既に登録済みの場合は登録先を上書きしない（Tauri版が入っている環境で
+/// native版を試しただけのときに、起動先を奪わないため）。
+#[cfg(windows)]
+pub fn ensure_autostart_default() -> bool {
+    registry::ensure_autostart_default()
+}
+
+#[cfg(not(windows))]
+pub fn ensure_autostart_default() -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod registry {
     use windows::core::{w, PCWSTR};
@@ -917,12 +993,20 @@ mod registry {
     use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows::Win32::System::Registry::{
         RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+        KEY_WRITE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_ANY,
+        RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
 
     const SETTINGS_KEY: PCWSTR = w!("Software\\pita-native-win32");
     const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     const RUN_VALUE: PCWSTR = w!("pita");
+    const APPROVED_KEY: PCWSTR =
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    /// Tauri版インストーラーと共有する「既定を適用済み」マーカー。
+    const MARKER_KEY: PCWSTR = w!("Software\\ksshmyr\\pita");
+    const MARKER_VALUE: PCWSTR = w!("AutostartConfigured");
+    /// StartupApproved の「有効」値（先頭 0x02 + ゼロ11バイト）。
+    const APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1016,12 +1100,55 @@ mod registry {
         }
     }
 
-    fn write_string(key: HKEY, name: PCWSTR, value: &str) {
+    fn write_string(key: HKEY, name: PCWSTR, value: &str) -> bool {
         let units = wide(value);
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-        unsafe {
-            let _ = RegSetValueExW(key, name, None, REG_SZ, Some(&bytes));
+        unsafe { RegSetValueExW(key, name, None, REG_SZ, Some(&bytes)) == ERROR_SUCCESS }
+    }
+
+    fn write_bytes(key: HKEY, name: PCWSTR, value: &[u8]) -> bool {
+        unsafe { RegSetValueExW(key, name, None, REG_BINARY, Some(value)) == ERROR_SUCCESS }
+    }
+
+    fn write_dword(key: HKEY, name: PCWSTR, value: u32) -> bool {
+        let bytes = value.to_le_bytes();
+        unsafe { RegSetValueExW(key, name, None, REG_DWORD, Some(&bytes)) == ERROR_SUCCESS }
+    }
+
+    fn read_value_bytes(subkey: PCWSTR, name: PCWSTR) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey,
+                name,
+                RRF_RT_ANY,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if err != ERROR_SUCCESS || size == 0 {
+            return None;
         }
+        let mut buf = vec![0u8; size as usize];
+        let mut size2 = size;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey,
+                name,
+                RRF_RT_ANY,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut size2),
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return None;
+        }
+        buf.truncate(size2 as usize);
+        Some(buf)
     }
 
     fn exe_path() -> Option<String> {
@@ -1033,7 +1160,7 @@ mod registry {
         Some(String::from_utf16_lossy(&buf[..len]))
     }
 
-    pub fn autostart_enabled() -> bool {
+    pub fn autostart_registered() -> bool {
         let mut size = 0u32;
         let err = unsafe {
             RegGetValueW(
@@ -1049,6 +1176,37 @@ mod registry {
         err == ERROR_SUCCESS && size > 2
     }
 
+    pub fn autostart_enabled() -> bool {
+        autostart_registered()
+            && super::startup_approved_enabled(
+                read_value_bytes(APPROVED_KEY, RUN_VALUE).as_deref(),
+            )
+    }
+
+    pub fn autostart_configured() -> bool {
+        let mut value: u32 = 0;
+        let mut size = 4u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                MARKER_KEY,
+                MARKER_VALUE,
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        err == ERROR_SUCCESS && value == 1
+    }
+
+    fn mark_configured() -> bool {
+        let Some(key) = open_key(MARKER_KEY) else {
+            return false;
+        };
+        write_dword(key.0, MARKER_VALUE, 1)
+    }
+
     pub fn set_autostart(enabled: bool) -> bool {
         let Some(key) = open_key(RUN_KEY) else {
             return false;
@@ -1058,11 +1216,31 @@ mod registry {
                 return false;
             };
             let command = format!("\"{path}\" {}", super::AUTOSTART_ARG);
-            write_string(key.0, RUN_VALUE, &command);
-            autostart_enabled()
+            if !write_string(key.0, RUN_VALUE, &command) {
+                return false;
+            }
+            // タスクマネージャーで無効化されていた場合も有効へ戻す。
+            let Some(approved) = open_key(APPROVED_KEY) else {
+                return false;
+            };
+            if !write_bytes(approved.0, RUN_VALUE, &APPROVED_ENABLED) {
+                return false;
+            }
+            mark_configured() && autostart_enabled()
         } else {
             let err = unsafe { RegDeleteValueW(key.0, RUN_VALUE) };
-            err == ERROR_SUCCESS || !autostart_enabled()
+            (err == ERROR_SUCCESS || !autostart_registered()) && mark_configured()
+        }
+    }
+
+    pub fn ensure_autostart_default() -> bool {
+        match super::autostart_default_action(autostart_configured(), autostart_registered()) {
+            super::AutostartDefaultAction::Preserve => autostart_enabled(),
+            super::AutostartDefaultAction::MarkOnly => {
+                let _ = mark_configured();
+                autostart_enabled()
+            }
+            super::AutostartDefaultAction::Enable => set_autostart(true),
         }
     }
 }
@@ -1404,5 +1582,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(PathBuf::from(backup)).unwrap(), "{broken");
         assert_eq!(Settings::load_from(&path), Settings::default());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn autostart_default_enables_only_on_first_run() {
+        assert_eq!(
+            autostart_default_action(false, false),
+            AutostartDefaultAction::Enable
+        );
+        assert_eq!(
+            autostart_default_action(false, true),
+            AutostartDefaultAction::MarkOnly
+        );
+        // 適用済みはオンでもオフでもユーザーの選択を守る。
+        assert_eq!(
+            autostart_default_action(true, true),
+            AutostartDefaultAction::Preserve
+        );
+        assert_eq!(
+            autostart_default_action(true, false),
+            AutostartDefaultAction::Preserve
+        );
+    }
+
+    #[test]
+    fn startup_approved_disabled_value_is_detected() {
+        assert!(startup_approved_enabled(None));
+        assert!(startup_approved_enabled(Some(&[])));
+        // 有効: 0x02 + ゼロ11バイト
+        assert!(startup_approved_enabled(Some(&[
+            0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ])));
+        // 無効: 0x03 + 無効化時刻（末尾8バイトが非ゼロ）
+        assert!(!startup_approved_enabled(Some(&[
+            0x03, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+        ])));
     }
 }

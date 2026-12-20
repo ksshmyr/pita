@@ -56,6 +56,133 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 /// 2回目起動時の扱い（下記 handle_second_launch）の両方で使う。
 const AUTOSTART_ARG: &str = "--autostart";
 
+/// 自動起動の「既定を適用済み」マーカー。
+/// インストーラー（NSIS hooks / MSI fragment）と native版も同じ
+/// HKCU\Software\ksshmyr\pita の AutostartConfigured を使う。
+/// マーカーが無い初回だけ既定で有効化し、設定でオフにした選択
+/// （マーカーあり・Runなし）はアップグレードでも守る。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AutostartDefaultAction {
+  /// 初回で未登録: 既定として有効化する。
+  Enable,
+  /// 初回だが既に登録済み（手動登録・他版など）: 上書きせずマーカーだけ書く。
+  MarkOnly,
+  /// 適用済み: ユーザーの選択をそのまま守る。
+  Preserve,
+}
+
+fn autostart_default_action(configured: bool, enabled: bool) -> AutostartDefaultAction {
+  if configured {
+    AutostartDefaultAction::Preserve
+  } else if enabled {
+    AutostartDefaultAction::MarkOnly
+  } else {
+    AutostartDefaultAction::Enable
+  }
+}
+
+#[cfg(target_os = "windows")]
+mod autostart_marker {
+  use windows::core::{w, PCWSTR};
+  use windows::Win32::Foundation::ERROR_SUCCESS;
+  use windows::Win32::System::Registry::{
+    RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
+  };
+
+  const MARKER_KEY: PCWSTR = w!("Software\\ksshmyr\\pita");
+  const MARKER_VALUE: PCWSTR = w!("AutostartConfigured");
+
+  pub fn is_configured() -> bool {
+    let mut value: u32 = 0;
+    let mut size = 4u32;
+    let err = unsafe {
+      RegGetValueW(
+        HKEY_CURRENT_USER,
+        MARKER_KEY,
+        MARKER_VALUE,
+        RRF_RT_REG_DWORD,
+        None,
+        Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+        Some(&mut size),
+      )
+    };
+    err == ERROR_SUCCESS && value == 1
+  }
+
+  pub fn mark_configured() -> Result<(), String> {
+    let mut key = HKEY::default();
+    let err = unsafe {
+      RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        MARKER_KEY,
+        None,
+        PCWSTR::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        None,
+        &mut key,
+        None,
+      )
+    };
+    if err != ERROR_SUCCESS {
+      return Err(format!("自動起動の設定を記録できませんでした ({err:?})"));
+    }
+    let value: u32 = 1;
+    let bytes = value.to_le_bytes();
+    let err = unsafe { RegSetValueExW(key, MARKER_VALUE, None, REG_DWORD, Some(&bytes)) };
+    unsafe {
+      let _ = windows::Win32::System::Registry::RegCloseKey(key);
+    }
+    if err == ERROR_SUCCESS {
+      Ok(())
+    } else {
+      Err(format!("自動起動の設定を記録できませんでした ({err:?})"))
+    }
+  }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod autostart_marker {
+  pub fn is_configured() -> bool {
+    true
+  }
+
+  pub fn mark_configured() -> Result<(), String> {
+    Ok(())
+  }
+}
+
+/// 設定画面で自動起動をトグルしたときに呼ぶ。マーカーを書くことで、
+/// ポータブル版でオフにした選択も後のインストール／アップグレードで守られる。
+#[tauri::command]
+fn mark_autostart_configured() -> Result<(), String> {
+  autostart_marker::mark_configured()
+}
+
+/// 初回起動時に自動起動を既定で有効化する（インストーラーで登録済みの
+/// 場合はマーカーがあるため何もしない。ポータブル版と、別ユーザーで
+/// インストールされた場合の受け皿）。開発ビルドでは登録しない。
+fn ensure_autostart_default(app: &tauri::AppHandle) {
+  if cfg!(debug_assertions) {
+    return;
+  }
+  use tauri_plugin_autostart::ManagerExt;
+  let manager = app.autolaunch();
+  let enabled = manager.is_enabled().unwrap_or(false);
+  match autostart_default_action(autostart_marker::is_configured(), enabled) {
+    AutostartDefaultAction::Preserve => {}
+    AutostartDefaultAction::MarkOnly => {
+      let _ = autostart_marker::mark_configured();
+    }
+    AutostartDefaultAction::Enable => {
+      if manager.enable().is_ok() {
+        let _ = autostart_marker::mark_configured();
+      }
+    }
+  }
+}
+
 const TRAY_ID: &str = "main-tray";
 const TRAY_SHOW_ID: &str = "tray-show";
 const TRAY_TOGGLE_PAUSE_ID: &str = "tray-toggle-pause";
@@ -1244,7 +1371,8 @@ pub fn run() {
       set_double_ctrl,
       set_summon_hotkey,
       set_summon_hotkey_capture,
-      set_paused
+      set_paused,
+      mark_autostart_configured
     ])
     // ×ボタンでは終了せず隠れて常駐する。終了はトレイメニューのみ。
     // app.exit() はこのイベントを通らないので、終了は妨げられない。
@@ -1261,6 +1389,9 @@ pub fn run() {
       }
     })
     .setup(|app| {
+      // 自動起動は既定で有効。インストーラーが登録済みなら何もしない。
+      ensure_autostart_default(app.handle());
+
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()
@@ -1358,7 +1489,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-  use super::{atomic_write, read_file_if_exists, second_launch_should_show};
+  use super::{
+    atomic_write, autostart_default_action, read_file_if_exists, second_launch_should_show,
+    AutostartDefaultAction,
+  };
 
   fn temp_history_path(test_name: &str) -> std::path::PathBuf {
     std::env::temp_dir()
@@ -1420,6 +1554,29 @@ mod tests {
       "C:\\pita\\pita.exe",
       "--autostart"
     ])));
+  }
+
+  #[test]
+  fn autostart_default_enables_only_on_first_run() {
+    // 初回・未登録だけ既定で有効化する。
+    assert_eq!(
+      autostart_default_action(false, false),
+      AutostartDefaultAction::Enable
+    );
+    // 初回でも既に登録済みなら上書きしない。
+    assert_eq!(
+      autostart_default_action(false, true),
+      AutostartDefaultAction::MarkOnly
+    );
+    // 適用済みはオンでもオフでもユーザーの選択を守る。
+    assert_eq!(
+      autostart_default_action(true, true),
+      AutostartDefaultAction::Preserve
+    );
+    assert_eq!(
+      autostart_default_action(true, false),
+      AutostartDefaultAction::Preserve
+    );
   }
 
   #[test]

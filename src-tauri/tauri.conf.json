@@ -37,7 +37,16 @@
     "android": {
       "debugApplicationIdSuffix": ".debug"
     },
-    "createUpdaterArtifacts": false
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": ["./windows/fragments/autostart.wxs"],
+        "componentRefs": ["PitaAutostartMarker"]
+      }
+    }
   },
   "plugins": {
     "updater": {

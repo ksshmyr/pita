@@ -135,7 +135,8 @@ secret除外を適用しない（Tauri版 `createSnippet` と同じ）。履歴�
 | コマンド | 意味 |
 |---|---|
 | `pause` / `resume` | 監視の一時停止・再開（settings.jsonへ書き、GUIと共有） |
-| `status` | バージョン・一時停止・件数・キュー・ファイルパス |
+| `autostart [status\|enable\|disable]` | Windows起動時の自動起動。既定で有効（初回起動で登録）。ポータブル版を消す前は `disable` で登録解除。履歴ファイルには触らない |
+| `status` | バージョン・一時停止・自動起動・件数・キュー・ファイルパス |
 | `version` / `help` | バージョン / コマンド一覧 |
 
 ## 出力形式
@@ -194,7 +195,8 @@ secret除外を適用しない（Tauri版 `createSnippet` と同じ）。履歴�
 | `fifo next` / `fifo undo` | `item`, `queue`（進めた／戻した後の状態） |
 | `fifo stop` | `stopped:true`, `discarded` |
 | `pause` / `resume` | `paused` |
-| `status` | `version`, `paused`, `history_count`, `template_count`, `queue`, `history_path`, `settings_path`, `state_path` |
+| `autostart status` / `enable` / `disable` | `autostart_enabled`, `autostart_registered`, `autostart_configured` |
+| `status` | `version`, `paused`, `autostart_enabled`, `autostart_registered`, `autostart_configured`, `history_count`, `template_count`, `queue`, `history_path`, `settings_path`, `state_path` |
 | `version` | `name:"pita"`, `version` |
 | `help` | `help`（一覧テキスト） |
 

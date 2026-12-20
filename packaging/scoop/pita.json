@@ -10,6 +10,7 @@
             "url": "https://github.com/ksshmyr/pita/releases/download/v0.1.0/pita-portable.zip"
         }
     },
+    "pre_uninstall": "if ($cmd -eq 'uninstall') { Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'pita' -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -Name 'pita' -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKCU:\\Software\\ksshmyr\\pita' -Name 'AutostartConfigured' -ErrorAction SilentlyContinue }",
     "bin": "pita.exe",
     "shortcuts": [
         [

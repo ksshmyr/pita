@@ -4342,6 +4342,11 @@ fn main() -> Result<()> {
     }
     let args: Vec<String> = std::env::args().collect();
     let autostart = args.iter().any(|a| a == AUTOSTART_ARG);
+    // 自動起動は既定で有効。インストーラーが無いnative版は初回起動で登録する。
+    // 設定でオフにした選択（マーカーあり）は守られる。開発ビルドでは登録しない。
+    if !cfg!(debug_assertions) {
+        let _ = settings::ensure_autostart_default();
+    }
     unsafe {
         // 単一起動: 2回目は既存ウィンドウを表示して終わる。
         // --autostart 付きの2回目は常駐中の画面を勝手に出さない。

@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  pita MSI fragment: Windows起動時の自動起動を既定で有効にする。
+
+  NSIS版（windows/hooks.nsh）・native版（settings.rs）と仕様を揃える:
+  - 初回インストール（AutostartConfigured マーカーが無い）では
+    HKCU\...\CurrentVersion\Run に "pita"（autostart引数付きのexeパス）
+    を登録し、StartupApproved も有効へ戻す。
+  - アップグレードではユーザーの選択を守る。設定でオフにした人
+    （マーカーあり・Runなし）には再登録せず、オンの人はパスだけ更新して
+    StartupApproved は触らない。
+  - アンインストールでは Run・StartupApproved を消す。マーカーは
+    コンポーネントが消す。メジャーアップグレードで旧版を消すとき
+    （UPGRADINGPRODUCTCODE あり）は消さない。
+
+  Run 値をコンポーネントにしないのは、ユーザーが設定で消した値を
+  修復・アップグレードで Windows Installer が復活させないため。
+  代わりに reg.exe のカスタムアクションで書く（HKCU なので
+  Impersonate="yes" でインストールしたユーザーのレジストリへ書く）。
+  マーカーだけはコンポーネントにし、このフラグメント全体が
+  リンクされる入口（componentRefs）も兼ねる。
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- インストール前の状態を読む。Secure はメジャーアップグレードでも
+         値が引き継がれるようにするため。 -->
+    <Property Id="PITA_AUTOSTART_CONFIGURED" Secure="yes">
+      <RegistrySearch Id="PitaAutostartConfiguredSearch"
+                      Root="HKCU"
+                      Key="Software\ksshmyr\pita"
+                      Name="AutostartConfigured"
+                      Type="raw" />
+    </Property>
+    <Property Id="PITA_AUTOSTART_REGISTERED" Secure="yes">
+      <RegistrySearch Id="PitaAutostartRegisteredSearch"
+                      Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                      Name="pita"
+                      Type="raw" />
+    </Property>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="PitaAutostartMarker" Guid="f59b9c12-9dad-49c8-bb98-0fd890ac40a1">
+        <RegistryKey Root="HKCU" Key="Software\ksshmyr\pita">
+          <RegistryValue Type="integer"
+                         Name="AutostartConfigured"
+                         Value="1"
+                         KeyPath="yes" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+
+    <!-- インストール時: 初回は登録＋有効化、既にオンならパスだけ更新。
+         条件は下の InstallExecuteSequence 側で付ける。 -->
+    <CustomAction Id="PitaAutostartRegister"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v pita /t REG_SZ /d &quot;\&quot;[INSTALLDIR]pita.exe\&quot; --autostart&quot; /f"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="check" />
+    <CustomAction Id="PitaAutostartApprove"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; add HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run /v pita /t REG_BINARY /d 020000000000000000000000 /f"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="check" />
+
+    <!-- アンインストール時: 登録を消す。値が既に無い場合 reg.exe は
+         失敗するので Return="ignore"。HKLM 側は管理者権限でトグルした
+         場合の残骸掃除で、権限が無ければ無視される。 -->
+    <CustomAction Id="PitaAutostartUnregister"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v pita /f"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+    <CustomAction Id="PitaAutostartUnapprove"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; delete HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run /v pita /f"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+    <CustomAction Id="PitaAutostartUnregisterMachine"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; delete HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v pita /f"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+    <CustomAction Id="PitaAutostartUnapproveMachine"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; delete HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run /v pita /f"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="PitaAutostartRegister" After="InstallFiles">
+        NOT PITA_AUTOSTART_CONFIGURED OR PITA_AUTOSTART_REGISTERED
+      </Custom>
+      <Custom Action="PitaAutostartApprove" After="PitaAutostartRegister">
+        NOT PITA_AUTOSTART_CONFIGURED
+      </Custom>
+      <Custom Action="PitaAutostartUnregister" Before="RemoveFiles">
+        REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+      <Custom Action="PitaAutostartUnapprove" After="PitaAutostartUnregister">
+        REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+      <Custom Action="PitaAutostartUnregisterMachine" After="PitaAutostartUnapprove">
+        REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+      <Custom Action="PitaAutostartUnapproveMachine" After="PitaAutostartUnregisterMachine">
+        REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

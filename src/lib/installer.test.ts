@@ -1,0 +1,79 @@
+import { describe, expect, it } from 'vitest'
+import tauriConfRaw from '../../src-tauri/tauri.conf.json?raw'
+import hooks from '../../src-tauri/windows/hooks.nsh?raw'
+import wxs from '../../src-tauri/windows/fragments/autostart.wxs?raw'
+import tauriLib from '../../src-tauri/src/lib.rs?raw'
+import nativeSettings from '../../native/src/settings.rs?raw'
+
+/**
+ * インストーラーの自動起動既定オンが、NSIS / MSI / アプリ側で
+ * ずれないように固定するテスト。
+ * 仕様: 初回インストールで既定オン、設定でオフにした選択は
+ * アップグレードでも守る、アンインストールで登録を消す。
+ * マーカーは HKCU\Software\ksshmyr\pita の AutostartConfigured。
+ */
+
+describe('installer autostart default', () => {
+  it('tauri.conf.json wires NSIS hooks and WiX fragment', () => {
+    const conf = JSON.parse(tauriConfRaw)
+    expect(conf.bundle.windows.nsis.installerHooks).toBe('./windows/hooks.nsh')
+    expect(conf.bundle.windows.wix.fragmentPaths).toEqual([
+      './windows/fragments/autostart.wxs',
+    ])
+    expect(conf.bundle.windows.wix.componentRefs).toEqual(['PitaAutostartMarker'])
+  })
+
+  it('NSIS hooks register on first install, preserve off, remove on uninstall', () => {
+    // 初回だけ StartupApproved まで有効化する
+    expect(hooks).toContain('NSIS_HOOK_PREINSTALL')
+    expect(hooks).toContain('NSIS_HOOK_POSTINSTALL')
+    expect(hooks).toContain('AutostartConfigured')
+    expect(hooks).toContain(
+      'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "pita"',
+    )
+    expect(hooks).toContain('--autostart')
+    expect(hooks).toContain('StartupApproved\\Run')
+    expect(hooks).toContain('020000000000000000000000')
+    // オフの選択（マーカーあり・Runなし）では再登録しない分岐がある
+    expect(hooks).toContain('$PitaAutostartConfigured != 1')
+    expect(hooks).toContain('$PitaAutostartRegistered != ""')
+    // アンインストールで消す。アップグレード中の旧版削除では消さない
+    expect(hooks).toContain('NSIS_HOOK_POSTUNINSTALL')
+    expect(hooks).toContain('$UpdateMode <> 1')
+    expect(hooks).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "pita"',
+    )
+    expect(hooks).toContain('DeleteRegValue HKCU "Software\\ksshmyr\\pita" "AutostartConfigured"')
+  })
+
+  it('WiX fragment registers on first install, preserves off, removes on uninstall', () => {
+    expect(wxs).toContain('Id="PitaAutostartMarker"')
+    expect(wxs).toContain('Name="AutostartConfigured"')
+    expect(wxs).toContain('PITA_AUTOSTART_CONFIGURED')
+    expect(wxs).toContain('PITA_AUTOSTART_REGISTERED')
+    // 初回は登録＋有効化、既にオンならパスだけ更新、オフなら何もしない
+    expect(wxs).toContain(
+      'NOT PITA_AUTOSTART_CONFIGURED OR PITA_AUTOSTART_REGISTERED',
+    )
+    expect(wxs).toContain('NOT PITA_AUTOSTART_CONFIGURED')
+    expect(wxs).toContain('[INSTALLDIR]pita.exe')
+    expect(wxs).toContain('--autostart')
+    expect(wxs).toContain('020000000000000000000000')
+    // HKCU へ書くためユーザー権限で実行する
+    expect(wxs).toContain('Impersonate="yes"')
+    // アンインストールで消す。メジャーアップグレードでは消さない
+    expect(wxs).toContain('REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE')
+    expect(wxs).toContain('delete HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run')
+  })
+
+  it('app side shares the same marker', () => {
+    const lib = tauriLib
+    expect(lib).toContain('Software\\\\ksshmyr\\\\pita')
+    expect(lib).toContain('AutostartConfigured')
+    expect(lib).toContain('ensure_autostart_default')
+    const native = nativeSettings
+    expect(native).toContain('Software\\\\ksshmyr\\\\pita')
+    expect(native).toContain('AutostartConfigured')
+    expect(native).toContain('ensure_autostart_default')
+  })
+})

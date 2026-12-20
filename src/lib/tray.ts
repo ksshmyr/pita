@@ -46,10 +46,17 @@ export async function isAutostartEnabled(): Promise<boolean | null> {
   return isEnabled()
 }
 
-/** 自動起動の ON/OFF。Web版では何もしない。 */
+/**
+ * 自動起動の ON/OFF。Web版では何もしない。
+ * 自動起動はインストール／初回起動で既定オンになるため、トグルしたら
+ * 「既定を適用済み」マーカーも書いて、オフの選択がアップグレードで
+ * 既定オンに戻らないようにする。
+ */
 export async function setAutostartEnabled(enabled: boolean): Promise<void> {
   if (!isTauri()) return
   const { enable, disable } = await import('@tauri-apps/plugin-autostart')
   if (enabled) await enable()
   else await disable()
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('mark_autostart_configured')
 }

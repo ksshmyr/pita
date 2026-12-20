@@ -11,7 +11,9 @@ GUI-CLI同期、設定統合）を実装した。
 - コアロジック9モジュール（history/exclude/app_exclude/fifo/templates/macro_expand/hotkey/hint/position）: TS版から移植
 - Win32シェル: 420x560・墨色と生成り・高密度・任天堂方式、検索EDIT、owner-drawリスト、設定画面、表示位置3モード、FIFOインジケータ
 - クリップボード監視＋secret形式除外＋アプリ単位除外、Ctrl2回押し、FIFO/LIFO中のみCtrl+V横取り、自動貼り付け、Alt+キー1キー選択、まとめ選択、画像履歴（DIB）
-- トレイ常駐・自動起動・単一起動・呼び出しキー変更
+- トレイ常駐・自動起動（既定で有効。初回起動で Run キーへ登録し、
+  設定でオフにした選択は Tauri版と共有するマーカーで守る。CLI の
+  `autostart status|enable|disable` でも切り替え可）・単一起動・呼び出しキー変更
 - 保存: DPAPI暗号化（Tauri版と同形式・同場所、履歴引き継ぎ可）、容量ガード、旧localStorage移行の読み取り口
 - バックアップ: 平文／AES-256-GCM+PBKDF2、現行形式と互換（WebCryptoとの相互運用を双方向実証）
 - 更新検知: WinHTTP直でGitHub Releases確認、日次制御・既読管理。自動更新第2段階は未実装
