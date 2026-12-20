@@ -54,6 +54,14 @@ describe('searchHistory', () => {
   it('空クエリは全件返す', () => {
     expect(searchHistory(items, '')).toHaveLength(3)
   })
+
+  it('正規化キャッシュがあっても書き換えられた項目は新しい内容で検索する', () => {
+    const mutable = item('9', 'りんご')
+    expect(searchHistory([mutable], 'りんご')).toHaveLength(1)
+    mutable.text = 'みかん'
+    expect(searchHistory([mutable], 'りんご')).toHaveLength(0)
+    expect(searchHistory([mutable], 'みかん')).toHaveLength(1)
+  })
 })
 
 describe('joinForPaste', () => {

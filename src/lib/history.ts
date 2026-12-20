@@ -99,20 +99,56 @@ export function addToHistory(
  * インクリメンタル検索。大文字小文字を区別せず、空白区切りはAND条件。
  * 本文に加えて定型文のメモとグループ名も検索対象にする。
  */
+// NFKCで全角英数字・半角カナ等の表記ゆれを吸収する
+const normalizeForSearch = (value: string) =>
+  value.normalize('NFKC').toLowerCase()
+
+/**
+ * 正規化済み検索対象のキャッシュ。10,000件では毎キー入力で全件を
+ * NFKC正規化すると約12msかかり、1フレーム（16.7ms）を圧迫する
+ * （docs/performance.md）。項目は不変として扱う前提だが、万一
+ * 同じオブジェクトが書き換えられても古い結果を返さないよう、
+ * 元フィールドとの一致を確認してから使う。
+ */
+const haystackCache = new WeakMap<
+  HistoryItem,
+  { text: string; kind?: string; note?: string; group?: string; haystack: string }
+>()
+
+function haystackFor(item: HistoryItem): string {
+  const cached = haystackCache.get(item)
+  if (
+    cached &&
+    cached.text === item.text &&
+    cached.kind === item.kind &&
+    cached.note === item.note &&
+    cached.group === item.group
+  ) {
+    return cached.haystack
+  }
+  const haystack = normalizeForSearch(
+    [
+      item.text,
+      item.kind === 'image' ? '画像 image' : '',
+      item.note ?? '',
+      item.group ?? '',
+    ].join('\n'),
+  )
+  haystackCache.set(item, {
+    text: item.text,
+    kind: item.kind,
+    note: item.note,
+    group: item.group,
+    haystack,
+  })
+  return haystack
+}
+
 export function searchHistory(items: HistoryItem[], query: string): HistoryItem[] {
-  // NFKCで全角英数字・半角カナ等の表記ゆれを吸収する
-  const normalize = (value: string) => value.normalize('NFKC').toLowerCase()
-  const keywords = normalize(query).split(/\s+/).filter(Boolean)
+  const keywords = normalizeForSearch(query).split(/\s+/).filter(Boolean)
   if (keywords.length === 0) return items
   return items.filter((item) => {
-    const haystack = normalize(
-      [
-        item.text,
-        item.kind === 'image' ? '画像 image' : '',
-        item.note ?? '',
-        item.group ?? '',
-      ].join('\n'),
-    )
+    const haystack = haystackFor(item)
     return keywords.every((keyword) => haystack.includes(keyword))
   })
 }

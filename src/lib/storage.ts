@@ -133,13 +133,84 @@ function utf8Length(text: string): number {
   return textEncoder.encode(text).length
 }
 
+/**
+ * 項目サイズのキャッシュ。保存のたびに10,000件すべてをJSON化＋
+ * UTF-8化して測り直すと数十msのロングタスクになる
+ * （docs/performance.md）。項目は不変として扱う前提だが、同じ
+ * オブジェクトが書き換えられても古いサイズを使わないよう、
+ * JSON化に影響する全フィールドの一致を確認してから使う。
+ */
+interface ItemSizes {
+  id: string
+  text: string
+  kind?: string
+  imageDataUrl?: string
+  imageWidth?: number
+  imageHeight?: number
+  copiedAt: number
+  useCount: number
+  pinned?: boolean
+  group?: string
+  note?: string
+  jsonBytes?: number
+  jsonChars?: number
+  textBytes?: number
+}
+
+const itemSizeCache = new WeakMap<HistoryItem, ItemSizes>()
+
+function sizesFor(item: HistoryItem): ItemSizes {
+  const cached = itemSizeCache.get(item)
+  if (
+    cached &&
+    cached.id === item.id &&
+    cached.text === item.text &&
+    cached.kind === item.kind &&
+    cached.imageDataUrl === item.imageDataUrl &&
+    cached.imageWidth === item.imageWidth &&
+    cached.imageHeight === item.imageHeight &&
+    cached.copiedAt === item.copiedAt &&
+    cached.useCount === item.useCount &&
+    cached.pinned === item.pinned &&
+    cached.group === item.group &&
+    cached.note === item.note
+  ) {
+    return cached
+  }
+  const sizes: ItemSizes = {
+    id: item.id,
+    text: item.text,
+    kind: item.kind,
+    imageDataUrl: item.imageDataUrl,
+    imageWidth: item.imageWidth,
+    imageHeight: item.imageHeight,
+    copiedAt: item.copiedAt,
+    useCount: item.useCount,
+    pinned: item.pinned,
+    group: item.group,
+    note: item.note,
+  }
+  itemSizeCache.set(item, sizes)
+  return sizes
+}
+
 /** 項目1件のJSON化サイズ（区切りのカンマ込み）。予算計算の単位。 */
 function itemJsonBytes(item: HistoryItem): number {
-  return utf8Length(JSON.stringify(item)) + 1
+  const sizes = sizesFor(item)
+  sizes.jsonBytes ??= utf8Length(JSON.stringify(item)) + 1
+  return sizes.jsonBytes
 }
 
 function itemJsonChars(item: HistoryItem): number {
-  return JSON.stringify(item).length + 1
+  const sizes = sizesFor(item)
+  sizes.jsonChars ??= JSON.stringify(item).length + 1
+  return sizes.jsonChars
+}
+
+function itemTextBytes(item: HistoryItem): number {
+  const sizes = sizesFor(item)
+  sizes.textBytes ??= utf8Length(item.text)
+  return sizes.textBytes
 }
 
 /** 1件上限を超える項目を保存対象から外す。 */
@@ -150,7 +221,7 @@ export function applyPerItemCap(items: HistoryItem[]): TrimResult {
     const oversized =
       item.kind === 'image'
         ? (item.imageDataUrl?.length ?? 0) > MAX_IMAGE_ITEM_CHARS
-        : utf8Length(item.text) > MAX_TEXT_ITEM_BYTES
+        : itemTextBytes(item) > MAX_TEXT_ITEM_BYTES
     if (oversized) dropped.push(item)
     else kept.push(item)
   }

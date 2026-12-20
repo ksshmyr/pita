@@ -322,6 +322,12 @@ describe('容量ガード（第0段階）', () => {
       'pinned-old',
     ])
 
+    // サイズキャッシュがあっても書き換えられた項目は新しいサイズで測る
+    const mutable = item('mutable', 'x'.repeat(10))
+    expect(dropOldestToFit([mutable], 200).kept).toHaveLength(1)
+    mutable.text = 'x'.repeat(500)
+    expect(dropOldestToFit([mutable], 200).kept).toHaveLength(0)
+
     // さらに古いテキストまで落とす予算でもピン留めは残る
     const tiny = dropOldestToFit(items, 10, measure)
     expect(tiny.kept.map((i) => i.id)).toEqual(['pinned-old'])

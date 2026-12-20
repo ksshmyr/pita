@@ -579,9 +579,12 @@ export default function ClipboardHistory() {
     return () => window.removeEventListener('focus', onFocus)
   }, [])
 
+  // 並び替えは履歴かモードが変わった時だけ。検索は順序を保つので、
+  // キー入力ごとに10,000件を並び替え直さない（docs/performance.md）。
+  const sorted = useMemo(() => sortHistory(items, sortMode), [items, sortMode])
   const filtered = useMemo(
-    () => sortHistory(searchHistory(items, query), sortMode),
-    [items, query, sortMode],
+    () => searchHistory(sorted, query),
+    [sorted, query],
   )
   const visible = useMemo(() => filtered.slice(0, DISPLAY_LIMIT), [filtered])
 
