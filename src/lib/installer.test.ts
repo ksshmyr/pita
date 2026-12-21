@@ -97,6 +97,11 @@ describe('installer autostart default', () => {
     // Sysnative 経由を第一候補にし、Sysnative が使えない環境
     // （64bit makensis / 32bit Windows）向けに System32 明示へ
     // フォールバックする。
+    // パスは相対指定: makensis はスクリプトフォルダへ CD する。
+    // FILEDIR プリデファインは起動時の相対指定のまま展開され、
+    // CD 後に付けると二重パスで見つからない（Run #41）。
+    expect(nativeNsi).toContain('-decode "icon.ico.b64" "icon.ico"')
+    expect(nativeNsi).not.toContain('__FILEDIR__')
     expect(nativeNsi).toContain('!if /FileExists "..\\..\\src-tauri\\icons\\icon.ico"')
     expect(nativeNsi).toContain(
       'call "%SystemRoot%\\Sysnative\\certutil.exe" -f -decode',

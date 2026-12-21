@@ -72,13 +72,18 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 ; System32 明示へフォールバックする（どちらか成功すればよい）。
 ; 先頭の call は、引用符で始まるコマンドを cmd /C が剥がす
 ; 問題を避けるため。
+; パスは相対指定にする。makensis は既定でスクリプトのある
+; フォルダへ CD するので、icon.ico.b64 はカレントで見つかる。
+; FILEDIR プリデファインは起動時の相対指定（installer\...）のまま
+; 展開され、CD 後に付けると installer\installer\... の
+; 二重パスになって見つからない（Run #41）。
 ; 絵柄を変える場合は make-icon.ps1 で icon.ico を作り直し、
 ; certutil -encode icon.ico icon.ico.b64 で更新すること。
 !if /FileExists "..\..\src-tauri\icons\icon.ico"
   !define PITA_ICON "..\..\src-tauri\icons\icon.ico"
 !else
-  !system 'call "%SystemRoot%\Sysnative\certutil.exe" -f -decode "${__FILEDIR__}\icon.ico.b64" "${__FILEDIR__}\icon.ico" || call "%SystemRoot%\System32\certutil.exe" -f -decode "${__FILEDIR__}\icon.ico.b64" "${__FILEDIR__}\icon.ico"' = 0
-  !define PITA_ICON "${__FILEDIR__}\icon.ico"
+  !system 'call "%SystemRoot%\Sysnative\certutil.exe" -f -decode "icon.ico.b64" "icon.ico" || call "%SystemRoot%\System32\certutil.exe" -f -decode "icon.ico.b64" "icon.ico"' = 0
+  !define PITA_ICON "icon.ico"
 !endif
 !define MUI_ICON "${PITA_ICON}"
 !define MUI_UNICON "${PITA_ICON}"

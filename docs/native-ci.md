@@ -224,6 +224,12 @@ makensis は 32bit のため System32 が SysWOW64 へリダイレクト
 System32 を指す別名）を第一候補にし、Sysnative が使えない
 環境（64bit makensis / 32bit Windows）向けに
 `%SystemRoot%\System32\certutil.exe` へフォールバックする。
+入出力パスは相対指定（`icon.ico.b64` → `icon.ico`）:
+makensis は既定でスクリプトフォルダへ CD する。
+FILEDIR プリデファインは起動時の相対指定（`installer\...`）の
+まま展開されるため、CD 後に付けると
+`installer\installer\icon.ico.b64` の二重パスになり
+CertUtil が ERROR_PATH_NOT_FOUND で落ちる（Run #41）。
 絵柄を変える場合は make-icon.ps1 で icon.ico を作り直し、
 `certutil -encode icon.ico icon.ico.b64` で更新する。
 追加のCIステップは不要。
