@@ -63,12 +63,21 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 ; 無ければ同梱の icon.ico.b64（同じ絵柄の icon.ico を base64 化した
 ; テキスト）を certutil で復元して使う。PowerShell スクリプト生成は
 ; CI で ParserError になったため使わない（Run #39）。
+; certutil は素の名前では呼ばない。makensis は 32bit のため、
+; PATH の System32 が SysWOW64 へリダイレクトされ、そこに無い
+; certutil が「認識されません」になる（Run #40）。System32 を
+; 明示しても同じリダイレクトを受けるので、32bit プロセスから
+; 実 System32 を指す Sysnative 経由で呼ぶ。Sysnative は 64bit
+; プロセスと 32bit Windows では使えないため、その場合は
+; System32 明示へフォールバックする（どちらか成功すればよい）。
+; 先頭の call は、引用符で始まるコマンドを cmd /C が剥がす
+; 問題を避けるため。
 ; 絵柄を変える場合は make-icon.ps1 で icon.ico を作り直し、
 ; certutil -encode icon.ico icon.ico.b64 で更新すること。
 !if /FileExists "..\..\src-tauri\icons\icon.ico"
   !define PITA_ICON "..\..\src-tauri\icons\icon.ico"
 !else
-  !system 'certutil -f -decode "${__FILEDIR__}\icon.ico.b64" "${__FILEDIR__}\icon.ico"' = 0
+  !system 'call "%SystemRoot%\Sysnative\certutil.exe" -f -decode "${__FILEDIR__}\icon.ico.b64" "${__FILEDIR__}\icon.ico" || call "%SystemRoot%\System32\certutil.exe" -f -decode "${__FILEDIR__}\icon.ico.b64" "${__FILEDIR__}\icon.ico"' = 0
   !define PITA_ICON "${__FILEDIR__}\icon.ico"
 !endif
 !define MUI_ICON "${PITA_ICON}"

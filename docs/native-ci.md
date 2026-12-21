@@ -217,6 +217,13 @@ Tauri ジョブが生成）が無ければ、コンパイル時に同梱の
 テキスト）を certutil で `native/installer/icon.ico` に復元する。
 当初は `make-icon.ps1` で生成していたが、CI（Run #39）で
 PowerShell ParserError になったため certutil 方式に変えた。
+certutil の呼び方は素の名前でも System32 明示でも不可:
+makensis は 32bit のため System32 が SysWOW64 へリダイレクト
+され、そこに無い certutil が見つからない（Run #40）。
+`%SystemRoot%\Sysnative\certutil.exe`（32bit プロセスから実
+System32 を指す別名）を第一候補にし、Sysnative が使えない
+環境（64bit makensis / 32bit Windows）向けに
+`%SystemRoot%\System32\certutil.exe` へフォールバックする。
 絵柄を変える場合は make-icon.ps1 で icon.ico を作り直し、
 `certutil -encode icon.ico icon.ico.b64` で更新する。
 追加のCIステップは不要。

@@ -91,8 +91,20 @@ describe('installer autostart default', () => {
     // native ジョブでは生成されない。参照だけだと makensis が落ちる。
     // PowerShell 生成は CI で ParserError になったため（Run #39）、
     // base64 テキストを certutil で復元する方式に固定する。
+    // ただし素の certutil は不可: makensis は 32bit のため PATH の
+    // System32 が SysWOW64 へリダイレクトされ、certutil が見つから
+    // ない（Run #40）。System32 明示も同じリダイレクトを受けるので、
+    // Sysnative 経由を第一候補にし、Sysnative が使えない環境
+    // （64bit makensis / 32bit Windows）向けに System32 明示へ
+    // フォールバックする。
     expect(nativeNsi).toContain('!if /FileExists "..\\..\\src-tauri\\icons\\icon.ico"')
-    expect(nativeNsi).toContain('certutil -f -decode')
+    expect(nativeNsi).toContain(
+      'call "%SystemRoot%\\Sysnative\\certutil.exe" -f -decode',
+    )
+    expect(nativeNsi).toContain(
+      '|| call "%SystemRoot%\\System32\\certutil.exe" -f -decode',
+    )
+    expect(nativeNsi).not.toContain("!system 'certutil")
     expect(nativeNsi).toContain('icon.ico.b64')
     expect(nativeNsi).not.toContain('powershell')
     expect(nativeNsi).toContain('!define MUI_ICON "${PITA_ICON}"')
