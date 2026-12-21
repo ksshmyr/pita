@@ -211,16 +211,22 @@ export async function fifoPasteNow(): Promise<void> {
 
 /**
  * 呼び出しキー（global-shortcut）をRust側で登録し直す。
+ * 現在のFIFO/LIFO開始キーも渡し、Rust側で重複を弾く
+ * （FIFO/LIFO自体はウィンドウ内ショートカットでOS登録しない）。
  * 他アプリと競合して登録できない場合は例外を投げる。
  * そのとき旧キーは登録されたまま残る（Rust側で保証）ので、
  * 呼び出し側は設定を旧値のままにしてエラーを表示すればよい。
  * Web版では何もしない（設定は保存され、Windows版で効く）。
  */
-export async function applySummonHotkey(accelerator: string): Promise<void> {
+export async function applySummonHotkey(
+  accelerator: string,
+  fifo: string,
+  lifo: string,
+): Promise<void> {
   if (!isTauri()) return
   const { invoke } = await import('@tauri-apps/api/core')
   try {
-    await invoke('set_summon_hotkey', { accelerator })
+    await invoke('set_summon_hotkey', { accelerator, fifo, lifo })
   } catch (error) {
     throw new Error(typeof error === 'string' ? error : '登録に失敗しました', { cause: error })
   }

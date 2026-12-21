@@ -91,11 +91,15 @@ import {
   DOUBLE_CTRL_INTERVAL_MAX,
   DOUBLE_CTRL_INTERVAL_MIN,
   DOUBLE_CTRL_INTERVAL_STEP,
+  HOTKEY_PURPOSE_LABELS,
   HOTKEY_STORAGE_KEY,
   hotkeyFromKeyEvent,
   hotkeyLabel,
+  hotkeyMatchesEvent,
   parseHotkeySettings,
+  sanitizeHotkeySettings,
   serializeHotkeySettings,
+  type HotkeyPurpose,
   type HotkeySettings,
 } from '../lib/hotkey'
 import {
@@ -214,7 +218,8 @@ export default function ClipboardHistory() {
     parseHotkeySettings(localStorage.getItem(HOTKEY_STORAGE_KEY)),
   )
   const [hotkeyError, setHotkeyError] = useState('')
-  const [capturingHotkey, setCapturingHotkey] = useState(false)
+  // キャプチャ中の用途（null はキャプチャしていない）
+  const [capturingHotkey, setCapturingHotkey] = useState<HotkeyPurpose | null>(null)
   const [hotkeyBusy, setHotkeyBusy] = useState(false)
   const hotkeySettingsRef = useRef(hotkeySettings)
   const [queue, setQueue] = useState<FifoQueue | null>(null)
@@ -397,7 +402,7 @@ export default function ClipboardHistory() {
     ).catch(() => {})
     void (async () => {
       try {
-        await applySummonHotkey(initial.summon)
+        await applySummonHotkey(initial.summon, initial.fifo, initial.lifo)
       } catch {
         const fallbackHint = initial.doubleCtrlEnabled
           ? 'Ctrl 2回押しでは呼び出せます。'
@@ -409,12 +414,16 @@ export default function ClipboardHistory() {
           )
           return
         }
-        persistHotkeySettings({
-          ...initial,
+        // 既定の呼び出しキーへ倒す。FIFO/LIFO開始キーが既定と重なっていたら
+        // そちらもサニタイズで倒して、3用途の重複を作らない。
+        const fallback = sanitizeHotkeySettings({
           summon: DEFAULT_HOTKEY_SETTINGS.summon,
+          fifo: initial.fifo,
+          lifo: initial.lifo,
         })
+        persistHotkeySettings({ ...initial, ...fallback })
         try {
-          await applySummonHotkey(DEFAULT_HOTKEY_SETTINGS.summon)
+          await applySummonHotkey(fallback.summon, fallback.fifo, fallback.lifo)
           setHotkeyError(
             `保存されていた呼び出しキー「${hotkeyLabel(initial.summon)}」を登録できなかったため、` +
               `既定の「${hotkeyLabel(DEFAULT_HOTKEY_SETTINGS.summon)}」に戻しました。`,
@@ -431,46 +440,69 @@ export default function ClipboardHistory() {
     // 初回だけ適用する（以降の変更は各ハンドラが反映する）
   }, [])
 
-  // 新しい呼び出しキーを登録する。失敗したら旧設定のままエラー表示
-  // （Rust側でも旧キーの登録は維持される）。
-  const commitSummonHotkey = async (nextSummon: string) => {
+  // キャプチャで一時的に外した呼び出しキーを戻す。戻せなければエラー表示。
+  const restoreSummonHotkey = async (): Promise<boolean> => {
+    try {
+      await setSummonHotkeyCapture(false)
+      return true
+    } catch {
+      setHotkeyError(
+        '元の呼び出しキーを登録し直せませんでした。もう一度「変更」を押して設定し直してください。',
+      )
+      return false
+    }
+  }
+
+  // 新しいホットキーを確定する。競合・登録失敗時は旧キーのままエラー表示
+  // （呼び出しキーはRust側でも旧キーの登録が維持される）。
+  // FIFO/LIFO開始はウィンドウ内ショートカットでOS登録しないが、
+  // キャプチャ中に外した呼び出しキーを戻してから保存する。
+  const commitHotkey = async (purpose: HotkeyPurpose, nextValue: string) => {
     const previous = hotkeySettingsRef.current
-    setCapturingHotkey(false)
-    if (nextSummon === previous.summon) {
-      // キャプチャで外していた場合は元に戻す
-      await setSummonHotkeyCapture(false).catch(() => {})
+    setCapturingHotkey(null)
+    if (nextValue === previous[purpose]) {
+      // 自分の現在のキーを押した場合は無変更で閉じ、呼び出しキーを戻す
+      if (await restoreSummonHotkey()) setHotkeyError('')
       return
     }
     setHotkeyBusy(true)
     try {
-      await applySummonHotkey(nextSummon)
-      persistHotkeySettings({ ...previous, summon: nextSummon })
+      if (purpose === 'summon') {
+        await applySummonHotkey(nextValue, previous.fifo, previous.lifo)
+      } else if (!(await restoreSummonHotkey())) {
+        // 呼び出しキーを戻せなかったら旧キーのままにする
+        return
+      }
+      persistHotkeySettings({ ...previous, [purpose]: nextValue })
       setHotkeyError('')
-      flash(`呼び出しキーを ${hotkeyLabel(nextSummon)} にしました`)
+      flash(
+        `${HOTKEY_PURPOSE_LABELS[purpose]}キーを ${hotkeyLabel(nextValue)} にしました`,
+      )
     } catch (error) {
       // Rust側で旧キーまで登録し直せなかった場合は、その旨を伝える
       const lostPrevious =
         error instanceof Error && error.message.includes('元のキーも登録し直せませんでした')
       setHotkeyError(
         lostPrevious
-          ? `「${hotkeyLabel(nextSummon)}」は登録できず、元の` +
+          ? `「${hotkeyLabel(nextValue)}」は登録できず、元の` +
               `「${hotkeyLabel(previous.summon)}」も登録し直せませんでした。` +
               '別の組み合わせを試してください。'
-          : `「${hotkeyLabel(nextSummon)}」は登録できませんでした` +
+          : `「${hotkeyLabel(nextValue)}」は登録できませんでした` +
               `（他のアプリと競合している可能性があります）。` +
-              `「${hotkeyLabel(previous.summon)}」のままです。`,
+              `「${hotkeyLabel(previous[purpose])}」のままです。`,
       )
     } finally {
       setHotkeyBusy(false)
     }
   }
 
-  const startHotkeyCapture = async () => {
+  const startHotkeyCapture = async (purpose: HotkeyPurpose) => {
     setHotkeyError('')
     try {
-      // 今の組み合わせを押してもウィンドウが閉じないよう一時的に外す
+      // 今の組み合わせを押してもウィンドウが閉じないよう、
+      // どの用途のキャプチャでも呼び出しキーを一時的に外す
       await setSummonHotkeyCapture(true)
-      setCapturingHotkey(true)
+      setCapturingHotkey(purpose)
     } catch {
       setHotkeyError(
         '現在の呼び出しキーを一時的に外せなかったため、変更を開始できませんでした。',
@@ -479,14 +511,8 @@ export default function ClipboardHistory() {
   }
 
   const cancelHotkeyCapture = async () => {
-    setCapturingHotkey(false)
-    try {
-      await setSummonHotkeyCapture(false)
-    } catch {
-      setHotkeyError(
-        '元の呼び出しキーを登録し直せませんでした。もう一度「変更」を押して設定し直してください。',
-      )
-    }
+    setCapturingHotkey(null)
+    await restoreSummonHotkey()
   }
 
   const updateDoubleCtrl = (patch: Partial<HotkeySettings>) => {
@@ -502,26 +528,64 @@ export default function ClipboardHistory() {
     ).catch(() => setHotkeyError('Ctrl 2回押しの設定を反映できませんでした。'))
   }
 
+  // 既定に戻す: 呼び出し/FIFO開始/LIFO開始/Ctrl 2回押し全部を既定へ。
+  // 呼び出しキーの登録が競合で失敗したら旧summonだけ保持してエラー表示
+  // （FIFO/LIFO開始とCtrl 2回押しは既定化する）。
   const resetHotkeySettings = async () => {
-    updateDoubleCtrl({
-      doubleCtrlEnabled: DEFAULT_HOTKEY_SETTINGS.doubleCtrlEnabled,
-      doubleCtrlIntervalMs: DEFAULT_HOTKEY_SETTINGS.doubleCtrlIntervalMs,
-    })
-    await commitSummonHotkey(DEFAULT_HOTKEY_SETTINGS.summon)
+    const previous = hotkeySettingsRef.current
+    setHotkeyBusy(true)
+    try {
+      await applySummonHotkey(
+        DEFAULT_HOTKEY_SETTINGS.summon,
+        DEFAULT_HOTKEY_SETTINGS.fifo,
+        DEFAULT_HOTKEY_SETTINGS.lifo,
+      )
+      persistHotkeySettings({ ...DEFAULT_HOTKEY_SETTINGS })
+      setHotkeyError('')
+      flash('ホットキーを既定に戻しました')
+    } catch {
+      // 旧summonがFIFO/LIFOの既定と重なっていたら、そちらを次点へ倒す
+      persistHotkeySettings({
+        ...DEFAULT_HOTKEY_SETTINGS,
+        ...sanitizeHotkeySettings({
+          summon: previous.summon,
+          fifo: DEFAULT_HOTKEY_SETTINGS.fifo,
+          lifo: DEFAULT_HOTKEY_SETTINGS.lifo,
+        }),
+      })
+      setHotkeyError(
+        `呼び出しキーを既定の「${hotkeyLabel(DEFAULT_HOTKEY_SETTINGS.summon)}」に` +
+          '登録できませんでした（他のアプリと競合している可能性があります）。' +
+          `呼び出しキーは「${hotkeyLabel(previous.summon)}」のままです。` +
+          'FIFO/LIFO開始キーとCtrl 2回押しは既定に戻しました。',
+      )
+    } finally {
+      setHotkeyBusy(false)
+    }
+    void applyDoubleCtrlSettings(
+      DEFAULT_HOTKEY_SETTINGS.doubleCtrlEnabled,
+      DEFAULT_HOTKEY_SETTINGS.doubleCtrlIntervalMs,
+    ).catch(() => setHotkeyError('Ctrl 2回押しの設定を反映できませんでした。'))
   }
 
   // キャプチャ中はキー入力を横取りする（アプリ内のショートカットを発火させない）
-  const hotkeyCaptureHandlersRef = useRef({ commitSummonHotkey, cancelHotkeyCapture })
+  const hotkeyCaptureHandlersRef = useRef({ commitHotkey, cancelHotkeyCapture })
   useEffect(() => {
-    hotkeyCaptureHandlersRef.current = { commitSummonHotkey, cancelHotkeyCapture }
+    hotkeyCaptureHandlersRef.current = { commitHotkey, cancelHotkeyCapture }
   })
   useEffect(() => {
     if (!capturingHotkey) return
+    const purpose = capturingHotkey
     const onKeyDown = (event: KeyboardEvent) => {
       event.preventDefault()
       event.stopPropagation()
       if (event.repeat) return
-      const result = hotkeyFromKeyEvent(event)
+      // 自分の用途は予約から外す（現在の自分のキーで無変更で閉じられる）。
+      // 他用途の現在の組み合わせ・内部予約は理由表示してキャプチャ継続。
+      const result = hotkeyFromKeyEvent(event, {
+        purpose,
+        current: hotkeySettingsRef.current,
+      })
       if (result.status === 'pending') return
       if (result.status === 'cancel') {
         void hotkeyCaptureHandlersRef.current.cancelHotkeyCapture()
@@ -529,7 +593,7 @@ export default function ClipboardHistory() {
         // キャプチャは続けて、別の組み合わせを押せるようにする
         setHotkeyError(result.reason)
       } else {
-        void hotkeyCaptureHandlersRef.current.commitSummonHotkey(result.value)
+        void hotkeyCaptureHandlersRef.current.commitHotkey(purpose, result.value)
       }
     }
     // フォーカスを失ったら取消して元のキーを戻す（一時停止状態を残さない）
@@ -1396,6 +1460,22 @@ export default function ClipboardHistory() {
       (target instanceof HTMLInputElement &&
         !inSearch &&
         ['text', 'password', 'search', ''].includes(target.type))
+    // FIFO/LIFO開始は検索欄フォーカス時（エディタ中除く）に、設定した
+    // 組み合わせ（修飾キーの完全一致＋物理キーcode）で開始する。
+    // F2編集・Altクイックキー等より先に判定し、設定したキーが
+    // それらと重なってもFIFO/LIFO開始が勝つ。
+    if (inSearch && !inEditor) {
+      if (hotkeyMatchesEvent(hotkeySettings.fifo, event.nativeEvent)) {
+        event.preventDefault()
+        startCollectQueue('fifo')
+        return
+      }
+      if (hotkeyMatchesEvent(hotkeySettings.lifo, event.nativeEvent)) {
+        event.preventDefault()
+        startCollectQueue('lifo')
+        return
+      }
+    }
     const pauseToggle =
       event.key.toLowerCase() === 'x' && event.ctrlKey && event.shiftKey
     const settingsToggle = event.key === ',' && (event.ctrlKey || event.metaKey)
@@ -1486,14 +1566,6 @@ export default function ClipboardHistory() {
       // クリボー式の1件戻す（モード中はフック側でも効く）
       event.preventDefault()
       undoQueue()
-    } else if (
-      (event.key.toLowerCase() === 'f' || event.key.toLowerCase() === 'l') &&
-      event.ctrlKey &&
-      event.shiftKey &&
-      !inEditor
-    ) {
-      event.preventDefault()
-      startCollectQueue(event.key.toLowerCase() === 'f' ? 'fifo' : 'lifo')
     } else if (event.key === 'Enter' && queue && !inEditor) {
       // FIFO中は検索文字があってもEnterはFIFOを進める（キューバー表示と一致させる）
       event.preventDefault()
@@ -1944,37 +2016,58 @@ export default function ClipboardHistory() {
             </div>
           </div>
           <div className="settings-group">
-            <span className="settings-label">呼び出しキー（Windows版で有効）</span>
-            <div className="hotkey-row">
-              <span>代替キー</span>
-              <kbd className="hotkey-kbd">
-                {capturingHotkey
-                  ? 'キーを押してください…'
-                  : hotkeyLabel(hotkeySettings.summon)}
-              </kbd>
-              <button
-                type="button"
-                className="queue-button"
-                disabled={hotkeyBusy}
-                onClick={() =>
-                  void (capturingHotkey ? cancelHotkeyCapture() : startHotkeyCapture())
-                }
-              >
-                {capturingHotkey ? '取消' : '変更'}
-              </button>
-              <button
-                type="button"
-                className="queue-button"
-                disabled={hotkeyBusy || capturingHotkey}
-                onClick={() => void resetHotkeySettings()}
-              >
-                既定に戻す
-              </button>
-            </div>
+            <span className="settings-label">ホットキー</span>
+            {(['summon', 'fifo', 'lifo'] as const).map((purpose) => (
+              <div className="hotkey-row" key={purpose}>
+                <span>
+                  {purpose === 'summon'
+                    ? '呼び出し（代替キー）'
+                    : HOTKEY_PURPOSE_LABELS[purpose]}
+                </span>
+                <kbd className="hotkey-kbd" data-hotkey={purpose}>
+                  {capturingHotkey === purpose
+                    ? 'キーを押してください…'
+                    : hotkeyLabel(hotkeySettings[purpose])}
+                </kbd>
+                <button
+                  type="button"
+                  className="queue-button"
+                  aria-label={
+                    capturingHotkey === purpose
+                      ? `${HOTKEY_PURPOSE_LABELS[purpose]}キーの変更を取消`
+                      : `${HOTKEY_PURPOSE_LABELS[purpose]}キーを変更`
+                  }
+                  disabled={
+                    hotkeyBusy ||
+                    (capturingHotkey !== null && capturingHotkey !== purpose)
+                  }
+                  onClick={() =>
+                    void (capturingHotkey === purpose
+                      ? cancelHotkeyCapture()
+                      : startHotkeyCapture(purpose))
+                  }
+                >
+                  {capturingHotkey === purpose ? '取消' : '変更'}
+                </button>
+                {purpose === 'summon' && (
+                  <button
+                    type="button"
+                    className="queue-button"
+                    disabled={hotkeyBusy || capturingHotkey !== null}
+                    onClick={() => void resetHotkeySettings()}
+                  >
+                    既定に戻す
+                  </button>
+                )}
+              </div>
+            ))}
             <p className="settings-note">
               「変更」を押して、使いたい組み合わせをそのまま押してください（Escで取消）。
               修飾キーは2つ以上（F1〜F12は1つでも可）。
-              他のアプリと競合する場合は登録できず、元のキーのままになります。
+              呼び出しキーはWindows版で有効で、他のアプリと競合する場合は
+              登録できず元のキーのままになります。
+              FIFO/LIFO開始キーはこのウィンドウ内でのみ有効です。
+              「既定に戻す」は3つのキーとCtrl 2回押しを全部既定に戻します。
             </p>
             {hotkeyError && (
               <p className="settings-warning" role="alert">
@@ -2107,7 +2200,8 @@ export default function ClipboardHistory() {
               <div><dt>編集ボタン / 定型文ビュー</dt><dd>定型文の追加・編集・CSV入出力</dd></div>
               <div><dt>Delete</dt><dd>行を削除（検索が空のとき）・Ctrl+Zで元に戻す</dd></div>
               <div><dt>Ctrl+Shift+X</dt><dd>監視の一時停止</dd></div>
-              <div><dt>Ctrl+Shift+F / L</dt><dd>FIFO/LIFO開始（コピーで集める）</dd></div>
+              <div><dt>{hotkeyLabel(hotkeySettings.fifo)}</dt><dd>FIFO開始（コピーで集める）</dd></div>
+              <div><dt>{hotkeyLabel(hotkeySettings.lifo)}</dt><dd>LIFO開始（コピーで集める）</dd></div>
               <div><dt>Ctrl+V（モード中）</dt><dd>キューの次を1件貼る（Windows版）</dd></div>
               <div><dt>Ctrl+Shift+Z</dt><dd>キューを1件戻す</dd></div>
               <div><dt>Esc</dt><dd>クリア → 閉じる</dd></div>

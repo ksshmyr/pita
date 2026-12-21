@@ -13,7 +13,8 @@ GUI-CLI同期、設定統合）を実装した。
 - クリップボード監視＋secret形式除外＋アプリ単位除外、Ctrl2回押し、FIFO/LIFO中のみCtrl+V横取り、自動貼り付け、Alt+キー1キー選択、まとめ選択、画像履歴（DIB）
 - トレイ常駐・自動起動（既定で有効。初回起動で Run キーへ登録し、
   設定でオフにした選択は Tauri版と共有するマーカーで守る。CLI の
-  `autostart status|enable|disable` でも切り替え可）・単一起動・呼び出しキー変更
+  `autostart status|enable|disable` でも切り替え可）・単一起動・呼び出し／FIFO開始／LIFO開始キー変更（既定 Ctrl+Shift+V/F/L、
+  設定でキャプチャ変更、重複・競合時は旧キー保持＋エラー表示）
 - 保存: DPAPI暗号化（Tauri版と同形式・同場所、履歴引き継ぎ可）、容量ガード、旧localStorage移行の読み取り口
 - バックアップ: 平文／AES-256-GCM+PBKDF2、現行形式と互換（WebCryptoとの相互運用を双方向実証）
 - 更新検知＋自動更新: WinHTTP直でGitHub Releases確認、日次制御・既読管理。

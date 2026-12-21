@@ -1,5 +1,10 @@
 ﻿# pita native インストーラー用 icon.ico の生成。
 #
+# 注意: NSIS コンパイル時のアイコン復元は icon.ico.b64 + certutil 方式
+# （pita-native.nsi 参照。PowerShell 生成は CI Run #39 で ParserError）。
+# このスクリプトは絵柄変更時に icon.ico を作り直すためのもの。
+# 作り直したら certutil -encode icon.ico icon.ico.b64 で更新すること。
+#
 # src-tauri/icons/icon.ico はバイナリのためリポジトリに置かず、
 # Tauri ジョブが app-icon.svg から生成する。native ジョブには
 # その生成ステップが無く、pita-native.nsi が参照して CI が

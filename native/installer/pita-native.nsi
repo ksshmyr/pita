@@ -60,11 +60,15 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 
 ; アイコン: src-tauri\icons\icon.ico はバイナリのためリポジトリに無く、
 ; Tauri ジョブが app-icon.svg から生成する。native ジョブには無いので、
-; 無ければ make-icon.ps1 で同じ絵柄を生成して使う。
+; 無ければ同梱の icon.ico.b64（同じ絵柄の icon.ico を base64 化した
+; テキスト）を certutil で復元して使う。PowerShell スクリプト生成は
+; CI で ParserError になったため使わない（Run #39）。
+; 絵柄を変える場合は make-icon.ps1 で icon.ico を作り直し、
+; certutil -encode icon.ico icon.ico.b64 で更新すること。
 !if /FileExists "..\..\src-tauri\icons\icon.ico"
   !define PITA_ICON "..\..\src-tauri\icons\icon.ico"
 !else
-  !system 'powershell -NoProfile -ExecutionPolicy Bypass -File "${__FILEDIR__}\make-icon.ps1"' = 0
+  !system 'certutil -f -decode "${__FILEDIR__}\icon.ico.b64" "${__FILEDIR__}\icon.ico"' = 0
   !define PITA_ICON "${__FILEDIR__}\icon.ico"
 !endif
 !define MUI_ICON "${PITA_ICON}"

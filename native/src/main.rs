@@ -55,7 +55,9 @@ use pita_native_win32::core::{app_exclude as core_app, exclude as core_exclude, 
 use pita_native_win32::core::hint as core_hint;
 use pita_native_win32::{backup, storage, sync, update};
 use pita_native_win32::model::{self, History, Item, ItemKind, Queue, QueueMode, SortMode};
-use pita_native_win32::settings::{self, DisplayPosition, Settings, SummonHotkey, AUTOSTART_ARG};
+use pita_native_win32::settings::{
+    self, DisplayPosition, HotkeyPurpose, Settings, SummonHotkey, AUTOSTART_ARG,
+};
 
 // ---- 配色: 既存 pita UI v3（墨色と生成り・ライト） ----
 const BG: (u8, u8, u8) = (0xef, 0xe9, 0xdb);
@@ -97,6 +99,8 @@ const ID_SET_UPDATE_CHECK: i32 = 1120;
 const ID_SET_CSV_IMPORT: i32 = 1121;
 const ID_SET_CSV_EXPORT: i32 = 1122;
 const ID_SET_AUTO_UPDATE: i32 = 1123;
+const ID_SET_FIFO_HOTKEY: i32 = 1124;
+const ID_SET_LIFO_HOTKEY: i32 = 1125;
 const ID_ED_GROUP_LABEL: i32 = 1201;
 const ID_ED_GROUP: i32 = 1202;
 const ID_ED_NOTE_LABEL: i32 = 1203;
@@ -205,6 +209,8 @@ struct App {
     set_plain: HWND,
     set_position: HWND,
     set_hotkey: HWND,
+    set_fifo_hotkey: HWND,
+    set_lifo_hotkey: HWND,
     set_interval_label: HWND,
     set_patterns: HWND,
     set_app_rules: HWND,
@@ -249,7 +255,8 @@ struct App {
     sync_base_stamp: Option<sync::FileStamp>,
     /// settings.json の変化検知用（CLI pause 等の取り込み）。
     settings_stamp: Option<(u64, i128)>,
-    capturing_hotkey: bool,
+    /// ホットキーキャプチャ中の用途（None = キャプチャしていない）。
+    capturing_hotkey: Option<HotkeyPurpose>,
     hotkey_registered: bool,
     composing: bool,
     last_written_seq: u32,
@@ -319,6 +326,8 @@ impl App {
             set_plain: HWND::default(),
             set_position: HWND::default(),
             set_hotkey: HWND::default(),
+            set_fifo_hotkey: HWND::default(),
+            set_lifo_hotkey: HWND::default(),
             set_interval_label: HWND::default(),
             set_patterns: HWND::default(),
             set_app_rules: HWND::default(),
@@ -357,7 +366,7 @@ impl App {
             sync_base: Vec::new(),
             sync_base_stamp: None,
             settings_stamp: None,
-            capturing_hotkey: false,
+            capturing_hotkey: None,
             hotkey_registered: false,
             composing: false,
             last_written_seq: 0,
@@ -850,7 +859,9 @@ unsafe fn layout(parent: HWND) {
 unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32) {
     let app = &*app_ptr(parent);
     let dpi = app.dpi;
-    let row_h = scale(22, dpi);
+    // FIFO/LIFO開始キーの行が増えた分、行高を詰めて全体の高さを保つ
+    let row_h = scale(20, dpi);
+    let btn_h = scale(24, dpi);
     let gap = scale(4, dpi);
     let bottom = y + body_h;
     macro_rules! place {
@@ -872,62 +883,73 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     }
     // 表示位置・呼び出しキー・間隔はボタン行
     let half = (w - gap) / 2;
-    let _ = MoveWindow(app.set_position, x, y, half, scale(28, dpi), true);
+    let _ = MoveWindow(app.set_position, x, y, half, btn_h, true);
     let _ = MoveWindow(
         app.set_hotkey,
         x + half + gap,
         y,
         w - half - gap,
-        scale(28, dpi),
+        btn_h,
         true,
     );
-    y += scale(28, dpi) + gap;
+    y += btn_h + gap;
+    // FIFO開始・LIFO開始キー（半分ずつ）
+    let _ = MoveWindow(app.set_fifo_hotkey, x, y, half, btn_h, true);
+    let _ = MoveWindow(
+        app.set_lifo_hotkey,
+        x + half + gap,
+        y,
+        w - half - gap,
+        btn_h,
+        true,
+    );
+    y += btn_h + gap;
     // 間隔: ラベル + − / ＋ 、右に既定に戻す
     let label_w = scale(150, dpi);
     let btn_w = scale(36, dpi);
     let reset_w = scale(110, dpi);
     let _ = MoveWindow(app.set_interval_label, x, y, label_w, row_h, true);
-    // set_controls: [.., position, hotkey, reset, minus, plus, interval_label, ...]
-    let minus = app.set_controls[8];
-    let plus = app.set_controls[9];
-    let reset = app.set_controls[7];
+    // set_controls: [.., position, hotkey, fifo_hotkey, lifo_hotkey, reset, minus, plus, ...]
+    let minus = app.set_controls[10];
+    let plus = app.set_controls[11];
+    let reset = app.set_controls[9];
     let _ = MoveWindow(minus, x + label_w + gap, y, btn_w, row_h, true);
     let _ = MoveWindow(plus, x + label_w + gap * 2 + btn_w, y, btn_w, row_h, true);
     let _ = MoveWindow(reset, x + w - reset_w, y, reset_w, row_h, true);
     y += row_h + gap;
 
-    // バックアップ／更新確認（set_controls[17..20]）
+    // バックアップ／更新確認（set_controls[19..22]）
     {
         let third = (w - gap * 2) / 3;
-        for (i, btn) in app.set_controls[17..20].iter().enumerate() {
-            let _ = MoveWindow(*btn, x + (third + gap) * i as i32, y, third, scale(28, dpi), true);
+        for (i, btn) in app.set_controls[19..22].iter().enumerate() {
+            let _ = MoveWindow(*btn, x + (third + gap) * i as i32, y, third, btn_h, true);
         }
-        y += scale(28, dpi) + gap;
+        y += btn_h + gap;
     }
-    // 定型文CSV入出力（set_controls[20..22]）
+    // 定型文CSV入出力（set_controls[22..24]）
     {
         let half = (w - gap) / 2;
-        for (i, btn) in app.set_controls[20..22].iter().enumerate() {
-            let _ = MoveWindow(*btn, x + (half + gap) * i as i32, y, half, scale(28, dpi), true);
+        for (i, btn) in app.set_controls[22..24].iter().enumerate() {
+            let _ = MoveWindow(*btn, x + (half + gap) * i as i32, y, half, btn_h, true);
         }
-        y += scale(28, dpi) + gap;
+        y += btn_h + gap;
     }
-    let patterns_label = app.set_controls[13];
-    let app_label = app.set_controls[14];
-    let note = app.set_controls[11];
-    let close = app.set_controls[12];
-    place!(patterns_label, scale(20, dpi), w);
-    let patterns_h = scale(30, dpi);
+    let patterns_label = app.set_controls[15];
+    let app_label = app.set_controls[16];
+    let note = app.set_controls[13];
+    let close = app.set_controls[14];
+    place!(patterns_label, scale(18, dpi), w);
+    let patterns_h = scale(24, dpi);
     place!(app.set_patterns, patterns_h, w);
-    place!(app_label, scale(20, dpi), w);
-    let rules_h = scale(28, dpi);
+    place!(app_label, scale(18, dpi), w);
+    let rules_h = scale(24, dpi);
     place!(app.set_app_rules, rules_h, w);
-    // 残りは注記と閉じるボタン
-    let close_h = scale(28, dpi);
-    let note_h = (bottom - y - close_h - gap).max(scale(36, dpi));
-    let _ = MoveWindow(note, x, y, w, note_h, true);
-    y += note_h + gap;
-    let _ = MoveWindow(close, x, y.min(bottom - close_h), scale(120, dpi), close_h, true);
+    // 残りは注記と閉じるボタン（同じ行に並べて重なりを避ける）
+    let close_h = scale(24, dpi);
+    let close_w = scale(120, dpi);
+    let note_h = (bottom - y).max(scale(36, dpi));
+    let _ = MoveWindow(note, x, y, w - close_w - gap, note_h, true);
+    let _ = MoveWindow(close, x + w - close_w, y, close_w, close_h, true);
 }
 
 /// 定型文エディタ。グループ・メモ・本文を縦に積み、下に保存/やめる/削除。
@@ -1558,10 +1580,12 @@ fn settings_file_stamp() -> Option<(u64, i128)> {
 /// CLI 等が settings.json を書き換えたら取り込む（pause・除外パターン等）。
 /// 設定画面表示中・ホットキー捕捉中は次回へ回す（編集中の値を潰さない）。
 /// 呼び出しキー／二重Ctrlが変わっていたら登録も追随する。
+/// FIFO/LIFO開始キーは設定の丸ごと差し替えで自然に取り込まれる
+/// （ウィンドウ内ショートカットなので OS 登録の追随は不要）。
 unsafe fn check_external_settings_change(parent: HWND) {
     let stamp = settings_file_stamp();
     let app = &*app_ptr(parent);
-    if stamp == app.settings_stamp || app.show_settings || app.capturing_hotkey {
+    if stamp == app.settings_stamp || app.show_settings || app.capturing_hotkey.is_some() {
         return;
     }
     let Ok(path) = settings::settings_file_path() else { return };
@@ -2373,10 +2397,26 @@ unsafe fn sync_settings_controls(parent: HWND) {
     );
     set_text(
         app.set_hotkey,
-        &if app.capturing_hotkey {
+        &if app.capturing_hotkey == Some(HotkeyPurpose::Summon) {
             "キーを押す…（Esc取消）".to_string()
         } else {
             format!("キー: {}（変更）", app.settings.summon.label())
+        },
+    );
+    set_text(
+        app.set_fifo_hotkey,
+        &if app.capturing_hotkey == Some(HotkeyPurpose::Fifo) {
+            "キーを押す…（Esc取消）".to_string()
+        } else {
+            format!("FIFO: {}（変更）", app.settings.fifo.label())
+        },
+    );
+    set_text(
+        app.set_lifo_hotkey,
+        &if app.capturing_hotkey == Some(HotkeyPurpose::Lifo) {
+            "キーを押す…（Esc取消）".to_string()
+        } else {
+            format!("LIFO: {}（変更）", app.settings.lifo.label())
         },
     );
     set_text(
@@ -3067,7 +3107,7 @@ unsafe fn apply_pending_update(parent: HWND) {
 }
 
 unsafe fn set_show_settings(parent: HWND, show_settings: bool) {
-    if !show_settings && (*app_ptr(parent)).capturing_hotkey {
+    if !show_settings && (*app_ptr(parent)).capturing_hotkey.is_some() {
         cancel_hotkey_capture(parent);
     }
     {
@@ -3142,39 +3182,8 @@ unsafe fn unregister_summon(parent: HWND) {
     let _ = UnregisterHotKey(Some(parent), HOTKEY_ID);
 }
 
-unsafe fn start_hotkey_capture(parent: HWND) {
-    // 今の組み合わせを押した瞬間にウィンドウが閉じないよう一時的に外す
-    unregister_summon(parent);
-    (*app_ptr(parent)).capturing_hotkey = true;
-    sync_settings_controls(parent);
-    let btn = (*app_ptr(parent)).set_hotkey;
-    let _ = SetFocus(Some(btn));
-}
-
-unsafe fn cancel_hotkey_capture(parent: HWND) {
-    let app = &mut *app_ptr(parent);
-    if !app.capturing_hotkey {
-        return;
-    }
-    app.capturing_hotkey = false;
-    let current = app.settings.summon;
-    app.hotkey_registered = register_summon(parent, current);
-    sync_settings_controls(parent);
-}
-
-/// キャプチャ中のキー入力。true を返したら消費済み。
-unsafe fn handle_hotkey_capture(parent: HWND, vk: u32) -> bool {
-    if vk == VK_ESCAPE.0 as u32 {
-        cancel_hotkey_capture(parent);
-        return true;
-    }
-    // 修飾キー単体は確定しない
-    if matches!(
-        vk,
-        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
-    ) {
-        return true;
-    }
+/// 現在押されている修飾キーを SummonHotkey の mods ビットで返す。
+fn current_modifier_mods() -> u32 {
     let mut mods = 0u32;
     if key_down(VK_CONTROL) {
         mods |= 0x0002;
@@ -3188,34 +3197,109 @@ unsafe fn handle_hotkey_capture(parent: HWND, vk: u32) -> bool {
     if key_down(VK_LWIN) || key_down(VK_RWIN) {
         mods |= 0x0008;
     }
-    let candidate = SummonHotkey { mods, vk };
-    if let Err(reason) = candidate.validate() {
-        // キャプチャは続けて、別の組み合わせを押せるようにする
-        flash(parent, reason);
+    mods
+}
+
+unsafe fn start_hotkey_capture(parent: HWND, purpose: HotkeyPurpose) {
+    // 今の呼び出しキーを押した瞬間にウィンドウが閉じないよう一時的に外す。
+    // FIFO/LIFO開始は OS 登録していないが、呼び出しキーの一時解除は
+    // どの用途のキャプチャでも同じく行い、確定/取消で戻す。
+    unregister_summon(parent);
+    (*app_ptr(parent)).capturing_hotkey = Some(purpose);
+    sync_settings_controls(parent);
+    let app = &*app_ptr(parent);
+    let btn = match purpose {
+        HotkeyPurpose::Summon => app.set_hotkey,
+        HotkeyPurpose::Fifo => app.set_fifo_hotkey,
+        HotkeyPurpose::Lifo => app.set_lifo_hotkey,
+    };
+    let _ = SetFocus(Some(btn));
+}
+
+unsafe fn cancel_hotkey_capture(parent: HWND) {
+    let app = &mut *app_ptr(parent);
+    if app.capturing_hotkey.is_none() {
+        return;
+    }
+    app.capturing_hotkey = None;
+    let current = app.settings.summon;
+    app.hotkey_registered = register_summon(parent, current);
+    sync_settings_controls(parent);
+}
+
+/// キャプチャ中のキー入力。true を返したら消費済み。
+unsafe fn handle_hotkey_capture(parent: HWND, vk: u32) -> bool {
+    let Some(purpose) = (*app_ptr(parent)).capturing_hotkey else {
+        return false;
+    };
+    if vk == VK_ESCAPE.0 as u32 {
+        cancel_hotkey_capture(parent);
         return true;
     }
-    // 新キーを登録し、競合したら旧キーに戻す
-    if register_summon(parent, candidate) {
-        let app = &mut *app_ptr(parent);
-        app.settings.summon = candidate;
-        app.capturing_hotkey = false;
-        app.hotkey_registered = true;
-        save_settings(parent);
-        sync_settings_controls(parent);
-        flash(
-            parent,
-            &format!("呼び出しキーを {} にしました", candidate.label()),
-        );
-    } else {
-        let app = &mut *app_ptr(parent);
-        app.capturing_hotkey = false;
-        let previous = app.settings.summon;
-        app.hotkey_registered = register_summon(parent, previous);
-        sync_settings_controls(parent);
-        flash(
-            parent,
-            "他のアプリと競合して登録できませんでした。元のキーのままです",
-        );
+    // 修飾キー単体は確定しない
+    if matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
+    ) {
+        return true;
+    }
+    let candidate = SummonHotkey {
+        mods: current_modifier_mods(),
+        vk,
+    };
+    // 自分の用途は予約から外れる（現在と同じ組み合わせの再入力可）。
+    // 他用途の現在の組み合わせ・内部予約との重複は理由を出して継続する。
+    let others = (*app_ptr(parent)).settings.other_hotkeys(purpose);
+    if let Err(reason) = candidate.validate_for(purpose, &others) {
+        // キャプチャは続けて、別の組み合わせを押せるようにする
+        flash(parent, &reason);
+        return true;
+    }
+    match purpose {
+        HotkeyPurpose::Summon => {
+            // 新キーを登録し、競合したら旧キーに戻す
+            if register_summon(parent, candidate) {
+                let app = &mut *app_ptr(parent);
+                app.settings.summon = candidate;
+                app.capturing_hotkey = None;
+                app.hotkey_registered = true;
+                save_settings(parent);
+                sync_settings_controls(parent);
+                flash(
+                    parent,
+                    &format!("呼び出しキーを {} にしました", candidate.label()),
+                );
+            } else {
+                let app = &mut *app_ptr(parent);
+                app.capturing_hotkey = None;
+                let previous = app.settings.summon;
+                app.hotkey_registered = register_summon(parent, previous);
+                sync_settings_controls(parent);
+                flash(
+                    parent,
+                    "他のアプリと競合して登録できませんでした。元のキーのままです",
+                );
+            }
+        }
+        HotkeyPurpose::Fifo | HotkeyPurpose::Lifo => {
+            // ウィンドウ内ショートカットなので OS 登録はしない。
+            // キャプチャ中に外していた呼び出しキーを戻す。
+            let app = &mut *app_ptr(parent);
+            app.settings.set_hotkey_for(purpose, candidate);
+            app.capturing_hotkey = None;
+            let summon = app.settings.summon;
+            app.hotkey_registered = register_summon(parent, summon);
+            save_settings(parent);
+            sync_settings_controls(parent);
+            flash(
+                parent,
+                &format!(
+                    "{}キーを {} にしました",
+                    purpose.label(),
+                    candidate.label()
+                ),
+            );
+        }
     }
     true
 }
@@ -3315,6 +3399,31 @@ unsafe fn escape_pressed(parent: HWND) {
     }
 }
 
+/// FIFO/LIFO開始キー（設定した組み合わせ、修飾完全一致＋VK）。
+/// F2編集・Altクイックキー等より先に判定するため、履歴操作キーの冒頭と
+/// Alt処理の前（WM_SYSKEYDOWN）の両方から呼ぶ。
+/// 設定画面・エディタ・パスフレーズ入力の表示中は発火しない。
+/// true を返したら消費済み。
+unsafe fn handle_queue_hotkey(parent: HWND, vk: u32) -> bool {
+    let app = &*app_ptr(parent);
+    if app.show_settings
+        || app.show_editor
+        || !matches!(app.prompt_action, PromptAction::None)
+    {
+        return false;
+    }
+    let mods = current_modifier_mods();
+    if mods == app.settings.fifo.mods && vk == app.settings.fifo.vk {
+        start_collect_queue(parent, QueueMode::Fifo);
+        true
+    } else if mods == app.settings.lifo.mods && vk == app.settings.lifo.vk {
+        start_collect_queue(parent, QueueMode::Lifo);
+        true
+    } else {
+        false
+    }
+}
+
 /// 履歴操作キー。true を返したら消費済み。
 unsafe fn handle_history_key(parent: HWND, vk: u32) -> bool {
     let app = &*app_ptr(parent);
@@ -3340,6 +3449,10 @@ unsafe fn handle_history_key(parent: HWND, vk: u32) -> bool {
     }
     if app.show_settings {
         return false;
+    }
+    // FIFO/LIFO開始キーは F2編集などの履歴操作より先に判定する
+    if handle_queue_hotkey(parent, vk) {
+        return true;
     }
 
     match vk {
@@ -3443,16 +3556,6 @@ unsafe fn handle_history_key(parent: HWND, vk: u32) -> bool {
                     }
                 }
             }
-            true
-        }
-        0x46 if ctrl && shift => {
-            // Ctrl+Shift+F FIFO開始（コピーで集める）
-            start_collect_queue(parent, QueueMode::Fifo);
-            true
-        }
-        0x4C if ctrl && shift => {
-            // Ctrl+Shift+L LIFO開始
-            start_collect_queue(parent, QueueMode::Lifo);
             true
         }
         0x5A if ctrl && shift => {
@@ -3683,8 +3786,13 @@ unsafe extern "system" fn control_proc(
         WM_IME_ENDCOMPOSITION => (*app).composing = false,
         WM_KEYDOWN | WM_SYSKEYDOWN if !(*app).composing => {
             let vk = wparam.0 as u32;
-            if (*app).capturing_hotkey {
+            if (*app).capturing_hotkey.is_some() {
                 handle_hotkey_capture(parent, vk);
+                return LRESULT(0);
+            }
+            // Alt併用のFIFO/LIFO開始キーは WM_SYSKEYDOWN で来るため、
+            // Altクイックキーより先に判定する
+            if (is_edit || is_list) && handle_queue_hotkey(parent, vk) {
                 return LRESULT(0);
             }
             if msg == WM_SYSKEYDOWN && (is_edit || is_list) && handle_alt_key(parent, vk) {
@@ -3751,9 +3859,9 @@ unsafe extern "system" fn control_proc(
                     // STATIC（ラベル・注記）はフォーカスできないので除く
                     let statics = [
                         (*app).set_interval_label,
-                        (&(*app).set_controls)[11],
                         (&(*app).set_controls)[13],
-                        (&(*app).set_controls)[14],
+                        (&(*app).set_controls)[15],
+                        (&(*app).set_controls)[16],
                     ];
                     let controls: Vec<HWND> = (*app)
                         .set_controls
@@ -4138,8 +4246,9 @@ unsafe fn create_controls(parent: HWND) -> bool {
 
     // 設定画面（文字のみ）。set_controls の並びは layout_settings と対応させる:
     // [paused, autopaste, autostart, double_ctrl, plain, position, hotkey,
-    //  reset, minus, plus, interval_label, note, close, patterns_label, app_label,
-    //  patterns, app_rules]
+    //  fifo_hotkey, lifo_hotkey, reset, minus, plus, interval_label, note, close,
+    //  patterns_label, app_label, patterns, app_rules, backup_export,
+    //  backup_import, update_check, csv_import, csv_export, auto_update]
     let check = |parent: HWND, text: PCWSTR, id: i32| {
         create_control(
             parent,
@@ -4158,6 +4267,8 @@ unsafe fn create_controls(parent: HWND) -> bool {
     app.set_auto_update = check(parent, w!("自動更新（取得まで自動、適用は確認してから）"), ID_SET_AUTO_UPDATE);
     app.set_position = create_control(parent, inst, w!("BUTTON"), w!("表示位置"), WS_TABSTOP.0, ID_SET_POSITION);
     app.set_hotkey = create_control(parent, inst, w!("BUTTON"), w!("呼び出しキー"), WS_TABSTOP.0, ID_SET_HOTKEY);
+    app.set_fifo_hotkey = create_control(parent, inst, w!("BUTTON"), w!("FIFO開始キー"), WS_TABSTOP.0, ID_SET_FIFO_HOTKEY);
+    app.set_lifo_hotkey = create_control(parent, inst, w!("BUTTON"), w!("LIFO開始キー"), WS_TABSTOP.0, ID_SET_LIFO_HOTKEY);
     let set_reset = create_control(parent, inst, w!("BUTTON"), w!("既定に戻す"), WS_TABSTOP.0, ID_SET_HOTKEY_RESET);
     let set_minus = create_control(parent, inst, w!("BUTTON"), w!("−"), WS_TABSTOP.0, ID_SET_INTERVAL_MINUS);
     let set_plus = create_control(parent, inst, w!("BUTTON"), w!("＋"), WS_TABSTOP.0, ID_SET_INTERVAL_PLUS);
@@ -4173,7 +4284,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         parent,
         inst,
         w!("STATIC"),
-        w!("ウィンドウを閉じてもトレイに常駐します。終了はトレイの右クリックメニューから。\nパスワードマネージャー等が付ける secret 形式は内容を読まずに捨てます。"),
+        w!("閉じてもトレイに常駐。終了はトレイ右クリックから。"),
         SS_LEFT.0 | SS_NOPREFIX.0,
         ID_SET_NOTE,
     );
@@ -4232,6 +4343,8 @@ unsafe fn create_controls(parent: HWND) -> bool {
         app.set_plain,
         app.set_position,
         app.set_hotkey,
+        app.set_fifo_hotkey,
+        app.set_lifo_hotkey,
         set_reset,
         set_minus,
         set_plus,
@@ -4409,33 +4522,46 @@ unsafe fn on_command(parent: HWND, id: i32, code: u32) {
             save_settings(parent);
             sync_settings_controls(parent);
         }
-        (ID_SET_HOTKEY, BN_CLICKED) => {
-            if (*app_ptr(parent)).capturing_hotkey {
+        (ID_SET_HOTKEY, BN_CLICKED)
+        | (ID_SET_FIFO_HOTKEY, BN_CLICKED)
+        | (ID_SET_LIFO_HOTKEY, BN_CLICKED) => {
+            let purpose = match id {
+                ID_SET_FIFO_HOTKEY => HotkeyPurpose::Fifo,
+                ID_SET_LIFO_HOTKEY => HotkeyPurpose::Lifo,
+                _ => HotkeyPurpose::Summon,
+            };
+            if (*app_ptr(parent)).capturing_hotkey == Some(purpose) {
                 cancel_hotkey_capture(parent);
             } else {
-                start_hotkey_capture(parent);
+                start_hotkey_capture(parent, purpose);
             }
         }
         (ID_SET_HOTKEY_RESET, BN_CLICKED) => {
-            if (*app_ptr(parent)).capturing_hotkey {
+            if (*app_ptr(parent)).capturing_hotkey.is_some() {
                 cancel_hotkey_capture(parent);
             }
+            // 呼び出し・FIFO開始・LIFO開始・Ctrl2回押しを全部既定へ。
+            // 既定の呼び出しキーが競合で登録できない場合は、旧設定を
+            // 全部保持してエラーだけ出す（中途半端にリセットしない）。
             let default = SummonHotkey::default();
             unregister_summon(parent);
             if register_summon(parent, default) {
                 let app = &mut *app_ptr(parent);
                 app.settings.summon = default;
+                app.settings.fifo = SummonHotkey::default_for(HotkeyPurpose::Fifo);
+                app.settings.lifo = SummonHotkey::default_for(HotkeyPurpose::Lifo);
                 app.settings.double_ctrl_enabled = true;
                 app.settings.double_ctrl_interval_ms = 400;
                 app.hotkey_registered = true;
                 hook::set_double_ctrl(true, 400);
                 save_settings(parent);
                 sync_settings_controls(parent);
-                flash(parent, "呼び出しキーを既定に戻しました");
+                flash(parent, "ホットキーを既定に戻しました");
             } else {
                 let previous = (*app_ptr(parent)).settings.summon;
                 let registered = register_summon(parent, previous);
                 (*app_ptr(parent)).hotkey_registered = registered;
+                sync_settings_controls(parent);
                 flash(parent, "既定キーを登録できませんでした（競合）");
             }
         }
@@ -4810,8 +4936,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             let app = &mut *app_ptr(hwnd);
-            if app.capturing_hotkey {
-                app.capturing_hotkey = false;
+            if app.capturing_hotkey.is_some() {
+                app.capturing_hotkey = None;
             }
             unregister_summon(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);

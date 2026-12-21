@@ -86,11 +86,15 @@ describe('installer autostart default', () => {
     expect(nativeNsi).toContain('WriteUninstaller')
   })
 
-  it('native NSIS installer generates its icon when the Tauri icon is absent', () => {
+  it('native NSIS installer restores its icon when the Tauri icon is absent', () => {
     // src-tauri/icons/icon.ico はバイナリのためリポジトリに無く、
     // native ジョブでは生成されない。参照だけだと makensis が落ちる。
+    // PowerShell 生成は CI で ParserError になったため（Run #39）、
+    // base64 テキストを certutil で復元する方式に固定する。
     expect(nativeNsi).toContain('!if /FileExists "..\\..\\src-tauri\\icons\\icon.ico"')
-    expect(nativeNsi).toContain('make-icon.ps1')
+    expect(nativeNsi).toContain('certutil -f -decode')
+    expect(nativeNsi).toContain('icon.ico.b64')
+    expect(nativeNsi).not.toContain('powershell')
     expect(nativeNsi).toContain('!define MUI_ICON "${PITA_ICON}"')
     expect(nativeNsi).toContain('!define MUI_UNICON "${PITA_ICON}"')
   })

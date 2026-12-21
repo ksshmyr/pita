@@ -387,8 +387,14 @@ fn set_double_ctrl(enabled: bool, interval_ms: u64) {
 
 /// 呼び出しキーの検証。フロント側 src/lib/hotkey.ts の normalizeHotkey と
 /// 同じ規則（保存値が壊れていても内部キーを奪わないための二重チェック）。
+/// FIFO/LIFO開始キーは設定変更可能なので固定では弾かず、フロントから
+/// 受け取った現在の組み合わせと重なる場合だけ弾く。
 /// 規則を変えるときは両方を揃えること。
-fn parse_summon_hotkey(accelerator: &str) -> Result<Shortcut, String> {
+fn parse_summon_hotkey(
+  accelerator: &str,
+  fifo: &str,
+  lifo: &str,
+) -> Result<Shortcut, String> {
   let shortcut =
     Shortcut::from_str(accelerator).map_err(|e| format!("キーを読めません: {e}"))?;
   let key_allowed = matches!(
@@ -467,13 +473,12 @@ fn parse_summon_hotkey(accelerator: &str) -> Result<Shortcut, String> {
   if !key_allowed {
     return Err("このキーは呼び出しキーに使えません".to_string());
   }
-  // pita内部で使う組み合わせ（RESERVED_HOTKEYS と同じ）
+  // pita内部で使う組み合わせ（INTERNAL_RESERVED_HOTKEYS と同じ）。
+  // FIFO/LIFO開始（既定 Ctrl+Shift+F / L）は設定変更可能なのでここでは
+  // 弾かず、下で現在の設定値との重複だけを見る。
   let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
   let reserved = (shortcut.mods == ctrl_shift
-    && matches!(
-      shortcut.key,
-      Code::KeyX | Code::KeyF | Code::KeyL | Code::KeyZ
-    ))
+    && matches!(shortcut.key, Code::KeyX | Code::KeyZ))
     || (shortcut.mods == Modifiers::CONTROL
       && matches!(
         shortcut.key,
@@ -481,6 +486,18 @@ fn parse_summon_hotkey(accelerator: &str) -> Result<Shortcut, String> {
       ));
   if reserved {
     return Err("pita内部で使っているキーのため、呼び出しキーにできません".to_string());
+  }
+  // 現在のFIFO/LIFO開始キーと重なる場合は弾く。
+  // 読めない値を渡されたら、重複を見逃さないよう失敗にする
+  // （フロントは正規化済みの値だけを送る）。
+  for (usage, value) in [("FIFO開始", fifo), ("LIFO開始", lifo)] {
+    let other = Shortcut::from_str(value)
+      .map_err(|e| format!("{usage}キーを読めません: {e}"))?;
+    if shortcut == other {
+      return Err(format!(
+        "{usage}で使っているキーのため、呼び出しキーにできません"
+      ));
+    }
   }
   let modifier_count = [
     Modifiers::CONTROL,
@@ -541,8 +558,13 @@ fn unregister_summon(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), S
 /// global-shortcut の登録はメインスレッドへ dispatch して待つため、
 /// コマンドは async にしてメインスレッドを塞がない。
 #[tauri::command]
-async fn set_summon_hotkey(app: tauri::AppHandle, accelerator: String) -> Result<(), String> {
-  let next = parse_summon_hotkey(&accelerator)?;
+async fn set_summon_hotkey(
+  app: tauri::AppHandle,
+  accelerator: String,
+  fifo: String,
+  lifo: String,
+) -> Result<(), String> {
+  let next = parse_summon_hotkey(&accelerator, &fifo, &lifo)?;
   let mut state = SUMMON_HOTKEY
     .lock()
     .map_err(|_| "呼び出しキーの状態を読めません".to_string())?;
@@ -1490,8 +1512,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
   use super::{
-    atomic_write, autostart_default_action, read_file_if_exists, second_launch_should_show,
-    AutostartDefaultAction,
+    atomic_write, autostart_default_action, parse_summon_hotkey, read_file_if_exists,
+    second_launch_should_show, AutostartDefaultAction,
   };
 
   fn temp_history_path(test_name: &str) -> std::path::PathBuf {
@@ -1577,6 +1599,41 @@ mod tests {
       autostart_default_action(true, false),
       AutostartDefaultAction::Preserve
     );
+  }
+
+  #[test]
+  fn summon_hotkey_rejects_only_current_fifo_lifo() {
+    // FIFO/LIFO開始を変更済みなら、既定の Ctrl+Shift+F / L を
+    // 呼び出しキーにできる（固定では弾かない）。
+    assert!(
+      parse_summon_hotkey("ctrl+shift+KeyF", "ctrl+alt+KeyG", "ctrl+alt+KeyH").is_ok()
+    );
+    assert!(
+      parse_summon_hotkey("ctrl+shift+KeyL", "ctrl+alt+KeyG", "ctrl+alt+KeyH").is_ok()
+    );
+    // 現在のFIFO/LIFO開始キーと重なる場合は弾く。
+    assert!(
+      parse_summon_hotkey("ctrl+shift+KeyF", "ctrl+shift+KeyF", "ctrl+shift+KeyL")
+        .is_err()
+    );
+    assert!(
+      parse_summon_hotkey("ctrl+alt+KeyH", "ctrl+shift+KeyF", "ctrl+alt+KeyH").is_err()
+    );
+    // 内部予約はFIFO/LIFOの設定によらず弾く。
+    for reserved in [
+      "ctrl+shift+KeyX",
+      "ctrl+shift+KeyZ",
+      "ctrl+KeyV",
+      "ctrl+Comma",
+      "ctrl+KeyP",
+      "ctrl+Space",
+      "ctrl+KeyZ",
+    ] {
+      assert!(
+        parse_summon_hotkey(reserved, "ctrl+alt+KeyG", "ctrl+alt+KeyH").is_err(),
+        "{reserved}"
+      );
+    }
   }
 
   #[test]

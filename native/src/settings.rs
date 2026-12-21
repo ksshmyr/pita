@@ -14,7 +14,8 @@
 //!   "paused": false,
 //!   "autoPaste": true,
 //!   "displayPosition": "cursor",
-//!   "hotkey": { "summon": "ctrl+shift+KeyV", "doubleCtrlEnabled": true,
+//!   "hotkey": { "summon": "ctrl+shift+KeyV", "fifo": "ctrl+shift+KeyF",
+//!               "lifo": "ctrl+shift+KeyL", "doubleCtrlEnabled": true,
 //!               "doubleCtrlIntervalMs": 400 },
 //!   "exclude": { "patternMode": "plain", "patterns": ["..."],
 //!                "appRules": [{ "id": "shell-0", "kind": "app",
@@ -81,6 +82,9 @@ use crate::core::hint::{self, HintContext};
 use crate::core::hotkey as core_hotkey;
 use crate::storage;
 
+/// ホットキーの用途（呼び出し/FIFO開始/LIFO開始）。core と共通。
+pub use crate::core::hotkey::HotkeyPurpose;
+
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 /// 設定ファイル名。置き場所は履歴と同じ `%APPDATA%\com.ksshmyr.pita\`。
@@ -141,7 +145,9 @@ impl DisplayPosition {
     }
 }
 
-/// 呼び出しキー（代替キー）。既定 Ctrl+Shift+V。
+/// ホットキーの組み合わせ（修飾ビット + VK）。呼び出し・FIFO開始・
+/// LIFO開始の3用途で共用する汎用コンボ。既定は用途ごとに
+/// Ctrl+Shift+V / Ctrl+Shift+F / Ctrl+Shift+L。
 /// mods は RegisterHotKey の HOT_KEY_MODIFIERS ビット（ALT=1, CTRL=2, SHIFT=4, WIN=8）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SummonHotkey {
@@ -151,14 +157,24 @@ pub struct SummonHotkey {
 
 impl Default for SummonHotkey {
     fn default() -> Self {
-        Self {
-            mods: MOD_CTRL | MOD_SHIFT,
-            vk: 0x56, // V
-        }
+        Self::default_for(HotkeyPurpose::Summon)
     }
 }
 
 impl SummonHotkey {
+    /// 用途ごとの既定の組み合わせ。
+    pub fn default_for(purpose: HotkeyPurpose) -> Self {
+        let vk = match purpose {
+            HotkeyPurpose::Summon => 0x56, // V
+            HotkeyPurpose::Fifo => 0x46,   // F
+            HotkeyPurpose::Lifo => 0x4C,   // L
+        };
+        Self {
+            mods: MOD_CTRL | MOD_SHIFT,
+            vk,
+        }
+    }
+
     pub fn label(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
         if self.mods & MOD_CTRL != 0 {
@@ -181,19 +197,41 @@ impl SummonHotkey {
         }
     }
 
-    /// 現行仕様の検証（src/lib/hotkey.ts / parse_summon_hotkey と同じ規則）:
+    /// 用途 `purpose` のキーとして検証する。規則は全用途共通
+    /// （src/lib/hotkey.ts / core::hotkey と同じ）:
     /// 修飾2つ以上（Shift以外1つ＋F1〜F12は可）、主キーは許可リストのみ、
-    /// pita 内部キーと衝突しない。
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if !vk_allowed(self.vk) {
-            return Err("このキーは呼び出しキーに使えません");
+    /// pita 内部キーと衝突しない。他の用途の現在の組み合わせ `others`
+    /// （用途, 組み合わせ）とも重複できない。自分の用途の項目は無視するので、
+    /// キャプチャで現在と同じ組み合わせを再入力しても弾かれない。
+    pub fn validate_for(
+        &self,
+        purpose: HotkeyPurpose,
+        others: &[(HotkeyPurpose, SummonHotkey)],
+    ) -> Result<(), String> {
+        if self.mods & !MOD_ALL != 0 || !vk_allowed(self.vk) {
+            return Err(format!("このキーは{}キーに使えません", purpose.label()));
         }
-        // 内部キー: Ctrl+Shift+X/F/L/Z, Ctrl+V/,/P/Space/Z
+        // 内部キー: Ctrl+Shift+X/Z, Ctrl+V/,/P/Space/Z
+        // （FIFO/LIFO開始の既定 Ctrl+Shift+F/L は用途の組み合わせなので含めない）
         let ctrl_shift = MOD_CTRL | MOD_SHIFT;
-        let reserved = (self.mods == ctrl_shift && matches!(self.vk, 0x58 | 0x46 | 0x4C | 0x5A))
+        let internal_reserved = (self.mods == ctrl_shift && matches!(self.vk, 0x58 | 0x5A))
             || (self.mods == MOD_CTRL && matches!(self.vk, 0x56 | 0xBC | 0x50 | 0x20 | 0x5A));
-        if reserved {
-            return Err("pita内部で使っているキーのため、呼び出しキーにできません");
+        if internal_reserved {
+            return Err(format!(
+                "pita内部で使っているキーのため、{}キーにできません",
+                purpose.label()
+            ));
+        }
+        // 他用途との重複（修飾不足より先に判定し、理由を具体的に出す）
+        for (other_purpose, other) in others {
+            if *other_purpose != purpose && other == self {
+                return Err(format!(
+                    "{} は「{}」で使っているため、{}キーにできません",
+                    self.label(),
+                    other_purpose.label(),
+                    purpose.label()
+                ));
+            }
         }
         let count = [MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_WIN]
             .iter()
@@ -202,19 +240,40 @@ impl SummonHotkey {
         let is_fkey = (0x70..=0x7B).contains(&self.vk); // F1..F12
         let single_non_shift = count == 1 && self.mods & MOD_SHIFT == 0;
         if count < 2 && !(single_non_shift && is_fkey) {
-            return Err("修飾キーを2つ以上組み合わせてください（F1〜F12 のときだけ1つでも可）");
+            return Err(
+                "修飾キーを2つ以上組み合わせてください（F1〜F12 のときだけ1つでも可）"
+                    .to_string(),
+            );
         }
         Ok(())
     }
 
-    /// core の正規形（例: "ctrl+shift+KeyV"）へ変換する。
-    /// 検証に通らない組み合わせ・未知の修飾ビット・許可外 VK は None。
-    ///
-    /// 注意: 記号キーの VK（VK_OEM_*）と物理キー位置（code 名）の対応は
-    /// US 配列基準。シェルの登録は VK のままなので動作は変わらないが、
-    /// Tauri 版が保存した code 名を日本語配列で読むと、記号キーだけ
-    /// 位置がずれる可能性がある（文字・数字・Fキー等は一致する）。
-    pub fn to_core_string(&self) -> Option<String> {
+    /// 呼び出しキーとして検証する（従来動作。FIFO/LIFO開始は既定の
+    /// Ctrl+Shift+F/L にある前提で重複を弾く）。
+    /// 現在の FIFO/LIFO 設定を踏まえる場合は [`SummonHotkey::validate_for`]。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        // 従来の静的メッセージへ戻す（理由の文面は用途別版と同趣旨）
+        match self.validate_for(
+            HotkeyPurpose::Summon,
+            &[
+                (HotkeyPurpose::Fifo, Self::default_for(HotkeyPurpose::Fifo)),
+                (HotkeyPurpose::Lifo, Self::default_for(HotkeyPurpose::Lifo)),
+            ],
+        ) {
+            Ok(()) => Ok(()),
+            Err(reason) if reason.starts_with("このキーは") => {
+                Err("このキーは呼び出しキーに使えません")
+            }
+            Err(reason) if reason.starts_with("修飾キーを") => {
+                Err("修飾キーを2つ以上組み合わせてください（F1〜F12 のときだけ1つでも可）")
+            }
+            Err(_) => Err("pita内部で使っているキーのため、呼び出しキーにできません"),
+        }
+    }
+
+    /// core の正規形の構文だけを作る（検証はしない）。
+    /// 未知の修飾ビット・許可外 VK は None。
+    fn core_string_syntax(&self) -> Option<String> {
         if self.mods & !MOD_ALL != 0 {
             return None;
         }
@@ -233,12 +292,71 @@ impl SummonHotkey {
             parts.push("super");
         }
         parts.push(code);
-        core_hotkey::normalize_hotkey(&parts.join("+")).ok()
+        Some(parts.join("+"))
     }
 
-    /// core の正規形（表記ゆれも可）から変換する。検証に通らなければ None。
-    pub fn from_core_str(value: &str) -> Option<Self> {
-        let normalized = core_hotkey::normalize_hotkey(value).ok()?;
+    /// 用途 `purpose` のキーとして core の正規形（例: "ctrl+shift+KeyV"）へ
+    /// 変換する。他の用途の現在の組み合わせ `others` と重複する場合や
+    /// 検証に通らない場合は None。
+    ///
+    /// 注意: 記号キーの VK（VK_OEM_*）と物理キー位置（code 名）の対応は
+    /// US 配列基準。シェルの登録は VK のままなので動作は変わらないが、
+    /// Tauri 版が保存した code 名を日本語配列で読むと、記号キーだけ
+    /// 位置がずれる可能性がある（文字・数字・Fキー等は一致する）。
+    pub fn to_core_string_for(
+        &self,
+        purpose: HotkeyPurpose,
+        others: &[(HotkeyPurpose, SummonHotkey)],
+    ) -> Option<String> {
+        let combo = self.core_string_syntax()?;
+        let others: Vec<(HotkeyPurpose, String)> = others
+            .iter()
+            .filter_map(|(other_purpose, other)| {
+                other
+                    .core_string_syntax()
+                    .map(|syntax| (*other_purpose, syntax))
+            })
+            .collect();
+        let others_ref: Vec<(HotkeyPurpose, &str)> = others
+            .iter()
+            .map(|(other_purpose, syntax)| (*other_purpose, syntax.as_str()))
+            .collect();
+        core_hotkey::normalize_hotkey_for(purpose, &combo, &others_ref).ok()
+    }
+
+    /// 呼び出しキーとして core の正規形へ変換する（従来動作。
+    /// FIFO/LIFO開始の既定と重なる組み合わせは None）。
+    pub fn to_core_string(&self) -> Option<String> {
+        self.to_core_string_for(
+            HotkeyPurpose::Summon,
+            &[
+                (HotkeyPurpose::Fifo, Self::default_for(HotkeyPurpose::Fifo)),
+                (HotkeyPurpose::Lifo, Self::default_for(HotkeyPurpose::Lifo)),
+            ],
+        )
+    }
+
+    /// core の正規形（表記ゆれも可）から用途 `purpose` のキーとして変換する。
+    /// 他の用途の現在の組み合わせ `others` と重複する場合や
+    /// 検証に通らない場合は None。
+    pub fn from_core_str_for(
+        value: &str,
+        purpose: HotkeyPurpose,
+        others: &[(HotkeyPurpose, SummonHotkey)],
+    ) -> Option<Self> {
+        let others_core: Vec<(HotkeyPurpose, String)> = others
+            .iter()
+            .filter_map(|(other_purpose, other)| {
+                other
+                    .core_string_syntax()
+                    .map(|syntax| (*other_purpose, syntax))
+            })
+            .collect();
+        let others_ref: Vec<(HotkeyPurpose, &str)> = others_core
+            .iter()
+            .map(|(other_purpose, syntax)| (*other_purpose, syntax.as_str()))
+            .collect();
+        let normalized = core_hotkey::normalize_hotkey_for(purpose, value, &others_ref).ok()?;
         let mut mods = 0u32;
         let mut vk = None;
         for token in normalized.split('+') {
@@ -251,8 +369,21 @@ impl SummonHotkey {
             }
         }
         let candidate = SummonHotkey { mods, vk: vk? };
-        candidate.validate().ok()?;
+        candidate.validate_for(purpose, others).ok()?;
         Some(candidate)
+    }
+
+    /// core の正規形（表記ゆれも可）から呼び出しキーとして変換する
+    /// （従来動作。FIFO/LIFO開始の既定と重なる組み合わせは None）。
+    pub fn from_core_str(value: &str) -> Option<Self> {
+        Self::from_core_str_for(
+            value,
+            HotkeyPurpose::Summon,
+            &[
+                (HotkeyPurpose::Fifo, Self::default_for(HotkeyPurpose::Fifo)),
+                (HotkeyPurpose::Lifo, Self::default_for(HotkeyPurpose::Lifo)),
+            ],
+        )
     }
 }
 
@@ -398,7 +529,12 @@ pub struct Settings {
     pub display_position: DisplayPosition,
     pub double_ctrl_enabled: bool,
     pub double_ctrl_interval_ms: u64,
+    /// 呼び出しキー（既定 Ctrl+Shift+V、OS登録する）。
     pub summon: SummonHotkey,
+    /// FIFO開始キー（既定 Ctrl+Shift+F、ウィンドウ内ショートカット）。
+    pub fifo: SummonHotkey,
+    /// LIFO開始キー（既定 Ctrl+Shift+L、ウィンドウ内ショートカット）。
+    pub lifo: SummonHotkey,
     /// 除外パターンの解釈。true=そのままの文字（平文部分一致、既定）、
     /// false=正規表現。アプリ除外と共有する（現行仕様）。
     pub pattern_plain: bool,
@@ -425,6 +561,8 @@ impl Default for Settings {
             double_ctrl_enabled: true,
             double_ctrl_interval_ms: 400,
             summon: SummonHotkey::default(),
+            fifo: SummonHotkey::default_for(HotkeyPurpose::Fifo),
+            lifo: SummonHotkey::default_for(HotkeyPurpose::Lifo),
             pattern_plain: true,
             exclude_patterns: String::new(),
             app_exclude_rules: String::new(),
@@ -439,20 +577,52 @@ impl Default for Settings {
 impl Settings {
     // ---- core 表現への変換 ----
 
-    /// core::hotkey::HotkeySettings 形。検証に通らない summon と
-    /// 範囲外の間隔は core の規則で既定値・丸めへ倒す。
-    pub fn hotkey_settings(&self) -> core_hotkey::HotkeySettings {
-        let summon = self
-            .summon
-            .to_core_string()
-            .unwrap_or_else(|| core_hotkey::HotkeySettings::default().summon);
-        core_hotkey::HotkeySettings {
-            summon,
-            double_ctrl_enabled: self.double_ctrl_enabled,
-            double_ctrl_interval_ms: core_hotkey::clamp_double_ctrl_interval(
-                self.double_ctrl_interval_ms as f64,
-            ),
+    /// 用途に対応するホットキーの組み合わせ。
+    pub fn hotkey_for(&self, purpose: HotkeyPurpose) -> SummonHotkey {
+        match purpose {
+            HotkeyPurpose::Summon => self.summon,
+            HotkeyPurpose::Fifo => self.fifo,
+            HotkeyPurpose::Lifo => self.lifo,
         }
+    }
+
+    pub fn set_hotkey_for(&mut self, purpose: HotkeyPurpose, combo: SummonHotkey) {
+        match purpose {
+            HotkeyPurpose::Summon => self.summon = combo,
+            HotkeyPurpose::Fifo => self.fifo = combo,
+            HotkeyPurpose::Lifo => self.lifo = combo,
+        }
+    }
+
+    /// 用途 `purpose` 以外の2用途の現在の組み合わせ（重複判定用）。
+    pub fn other_hotkeys(
+        &self,
+        purpose: HotkeyPurpose,
+    ) -> [(HotkeyPurpose, SummonHotkey); 2] {
+        let mut others = [(HotkeyPurpose::Summon, self.summon); 2];
+        let mut index = 0;
+        for other in HotkeyPurpose::ALL {
+            if other != purpose {
+                others[index] = (other, self.hotkey_for(other));
+                index += 1;
+            }
+        }
+        others
+    }
+
+    /// core::hotkey::HotkeySettings 形。検証に通らない・重複する組み合わせと
+    /// 範囲外の間隔は core の規則（優先順位 summon > fifo > lifo）で
+    /// 既定値・次点・丸めへ倒す。
+    pub fn hotkey_settings(&self) -> core_hotkey::HotkeySettings {
+        core_hotkey::sanitize_hotkey_settings(&core_hotkey::HotkeySettings {
+            summon: self.summon.core_string_syntax().unwrap_or_default(),
+            fifo: self.fifo.core_string_syntax().unwrap_or_default(),
+            lifo: self.lifo.core_string_syntax().unwrap_or_default(),
+            double_ctrl_enabled: self.double_ctrl_enabled,
+            double_ctrl_interval_ms: self
+                .double_ctrl_interval_ms
+                .min(u32::MAX as u64) as u32,
+        })
     }
 
     pub fn pattern_mode(&self) -> PatternMode {
@@ -497,6 +667,8 @@ impl Settings {
             "displayPosition": self.display_position.as_str(),
             "hotkey": {
                 "summon": hotkey.summon,
+                "fifo": hotkey.fifo,
+                "lifo": hotkey.lifo,
                 "doubleCtrlEnabled": hotkey.double_ctrl_enabled,
                 "doubleCtrlIntervalMs": hotkey.double_ctrl_interval_ms,
             },
@@ -565,12 +737,16 @@ impl Settings {
             Some(Value::String(text)) => Some(text.clone()),
             _ => {
                 if record.contains_key("summon")
+                    || record.contains_key("fifo")
+                    || record.contains_key("lifo")
                     || record.contains_key("doubleCtrlEnabled")
                     || record.contains_key("doubleCtrlIntervalMs")
                 {
                     Some(
                         json!({
                             "summon": record.get("summon").cloned().unwrap_or(Value::Null),
+                            "fifo": record.get("fifo").cloned().unwrap_or(Value::Null),
+                            "lifo": record.get("lifo").cloned().unwrap_or(Value::Null),
                             "doubleCtrlEnabled": record.get("doubleCtrlEnabled").cloned().unwrap_or(Value::Null),
                             "doubleCtrlIntervalMs": record.get("doubleCtrlIntervalMs").cloned().unwrap_or(Value::Null),
                         })
@@ -582,9 +758,29 @@ impl Settings {
             }
         };
         if let Some(raw) = hotkey_raw {
+            // core 側で優先順位 summon > fifo > lifo のサニタイズ済み。
+            // 旧保存値（fifo/lifo 無し）は既定で読める。
             let parsed = core_hotkey::parse_hotkey_settings(Some(&raw));
-            if let Some(summon) = SummonHotkey::from_core_str(&parsed.summon) {
-                s.summon = summon;
+            for purpose in HotkeyPurpose::ALL {
+                let combo = SummonHotkey::from_core_str_for(
+                    parsed.hotkey_for(purpose),
+                    purpose,
+                    &[],
+                )
+                .unwrap_or_else(|| SummonHotkey::default_for(purpose));
+                s.set_hotkey_for(purpose, combo);
+            }
+            // 変換に失敗して既定へ倒れた項目が他と重なる場合に備え、
+            // もう一度サニタイズして3用途の整合を取る
+            let sanitized = s.hotkey_settings();
+            for purpose in HotkeyPurpose::ALL {
+                if let Some(combo) = SummonHotkey::from_core_str_for(
+                    sanitized.hotkey_for(purpose),
+                    purpose,
+                    &[],
+                ) {
+                    s.set_hotkey_for(purpose, combo);
+                }
             }
             s.double_ctrl_enabled = parsed.double_ctrl_enabled;
             s.double_ctrl_interval_ms = parsed.double_ctrl_interval_ms as u64;
@@ -1269,6 +1465,14 @@ mod tests {
                 mods: MOD_ALT | MOD_WIN,
                 vk: 0x78, // F9
             },
+            fifo: SummonHotkey {
+                mods: MOD_CTRL | MOD_ALT,
+                vk: 0x47, // G
+            },
+            lifo: SummonHotkey {
+                mods: MOD_ALT | MOD_SHIFT,
+                vk: 0x48, // H
+            },
             pattern_plain: false,
             exclude_patterns: "secret-.*\n\ntoken".to_string(),
             app_exclude_rules: "app:KeePass.exe\ntitle:銀行".to_string(),
@@ -1302,6 +1506,8 @@ mod tests {
         // hotkey は core::hotkey の保存形そのまま
         let hotkey = core_hotkey::parse_hotkey_settings(Some(&value["hotkey"].to_string()));
         assert_eq!(hotkey.summon, "alt+super+F9");
+        assert_eq!(hotkey.fifo, "ctrl+alt+KeyG");
+        assert_eq!(hotkey.lifo, "alt+shift+KeyH");
         assert!(!hotkey.double_ctrl_enabled);
         assert_eq!(hotkey.double_ctrl_interval_ms, 600);
         // appRules は core::app_exclude の保存形そのまま
@@ -1350,6 +1556,14 @@ mod tests {
         assert!(!parsed.paused);
         assert_eq!(parsed.display_position, DisplayPosition::Cursor);
         assert_eq!(parsed.summon, SummonHotkey::default());
+        assert_eq!(
+            parsed.fifo,
+            SummonHotkey::default_for(HotkeyPurpose::Fifo)
+        );
+        assert_eq!(
+            parsed.lifo,
+            SummonHotkey::default_for(HotkeyPurpose::Lifo)
+        );
         assert!(parsed.pattern_plain);
         assert_eq!(parsed.app_exclude_rules, "");
         assert_eq!(parsed.sort_mode_dword, 0);
@@ -1371,6 +1585,8 @@ mod tests {
             r#"{
                 "displayPosition": 1,
                 "summon": "ctrl+alt+KeyB",
+                "fifo": "ctrl+alt+KeyG",
+                "lifo": "alt+shift+KeyH",
                 "doubleCtrlEnabled": false,
                 "doubleCtrlIntervalMs": 430,
                 "patternPlain": false,
@@ -1388,6 +1604,20 @@ mod tests {
             SummonHotkey {
                 mods: MOD_CTRL | MOD_ALT,
                 vk: 0x42
+            }
+        );
+        assert_eq!(
+            parsed.fifo,
+            SummonHotkey {
+                mods: MOD_CTRL | MOD_ALT,
+                vk: 0x47
+            }
+        );
+        assert_eq!(
+            parsed.lifo,
+            SummonHotkey {
+                mods: MOD_ALT | MOD_SHIFT,
+                vk: 0x48
             }
         );
         assert!(!parsed.double_ctrl_enabled);
@@ -1626,5 +1856,193 @@ mod tests {
         assert!(!startup_approved_enabled(Some(&[
             0x03, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
         ])));
+    }
+
+    #[test]
+    fn validate_for_purpose_rules_and_duplicates() {
+        use HotkeyPurpose::{Fifo, Lifo, Summon};
+        let fifo_default = SummonHotkey::default_for(Fifo);
+        let lifo_default = SummonHotkey::default_for(Lifo);
+        // 自分の用途の既定は通る（キャプチャで再入力できる）
+        assert!(fifo_default
+            .validate_for(Fifo, &[(Summon, SummonHotkey::default()), (Fifo, fifo_default)])
+            .is_ok());
+        assert!(lifo_default.validate_for(Lifo, &[]).is_ok());
+        // FIFOを他へ移せば空いた組み合わせを呼び出しに使える
+        let moved_fifo = SummonHotkey {
+            mods: MOD_CTRL | MOD_ALT,
+            vk: 0x47,
+        };
+        assert!(fifo_default
+            .validate_for(Summon, &[(Fifo, moved_fifo), (Lifo, lifo_default)])
+            .is_ok());
+        // 他用途の現在の組み合わせと重複不可。理由に用途名が入る
+        let reason = moved_fifo
+            .validate_for(Summon, &[(Fifo, moved_fifo), (Lifo, lifo_default)])
+            .unwrap_err();
+        assert!(reason.contains("FIFO開始"), "{reason}");
+        assert!(reason.contains("呼び出しキーにできません"), "{reason}");
+        let reason = SummonHotkey::default()
+            .validate_for(Fifo, &[(Summon, SummonHotkey::default()), (Lifo, lifo_default)])
+            .unwrap_err();
+        assert!(reason.contains("呼び出し"), "{reason}");
+        assert!(reason.contains("FIFO開始キーにできません"), "{reason}");
+        // 内部予約はどの用途でも不可
+        for purpose in HotkeyPurpose::ALL {
+            for combo in [
+                SummonHotkey { mods: MOD_CTRL | MOD_SHIFT, vk: 0x58 }, // X
+                SummonHotkey { mods: MOD_CTRL | MOD_SHIFT, vk: 0x5A }, // Z
+                SummonHotkey { mods: MOD_CTRL, vk: 0x56 },             // V
+                SummonHotkey { mods: MOD_CTRL, vk: 0xBC },             // ,
+                SummonHotkey { mods: MOD_CTRL, vk: 0x50 },             // P
+                SummonHotkey { mods: MOD_CTRL, vk: 0x20 },             // Space
+                SummonHotkey { mods: MOD_CTRL, vk: 0x5A },             // Z
+            ] {
+                assert!(combo.validate_for(purpose, &[]).is_err(), "{purpose:?} {combo:?}");
+            }
+        }
+        // 修飾不足・許可外VK・未知ビット
+        assert!(SummonHotkey { mods: MOD_CTRL, vk: 0x46 }
+            .validate_for(Fifo, &[])
+            .is_err());
+        assert!(SummonHotkey { mods: MOD_CTRL, vk: 0x71 } // Ctrl+F2 は可
+            .validate_for(Fifo, &[])
+            .is_ok());
+        assert!(SummonHotkey { mods: MOD_CTRL | MOD_SHIFT, vk: 0x0D } // Enter
+            .validate_for(Fifo, &[])
+            .is_err());
+        assert!(SummonHotkey { mods: MOD_CTRL | MOD_SHIFT | 0x4000, vk: 0x46 }
+            .validate_for(Fifo, &[])
+            .is_err());
+        // 従来の validate は FIFO/LIFO既定を呼び出しキーにできない
+        assert!(fifo_default.validate().is_err());
+        assert!(lifo_default.validate().is_err());
+        assert!(SummonHotkey::default().validate().is_ok());
+    }
+
+    #[test]
+    fn core_string_for_purpose_round_trip() {
+        use HotkeyPurpose::{Fifo, Lifo, Summon};
+        let fifo_default = SummonHotkey::default_for(Fifo);
+        // 用途別なら既定が往復する
+        assert_eq!(
+            fifo_default.to_core_string_for(Fifo, &[]).as_deref(),
+            Some("ctrl+shift+KeyF")
+        );
+        assert_eq!(
+            SummonHotkey::from_core_str_for("ctrl+shift+KeyF", Fifo, &[]),
+            Some(fifo_default)
+        );
+        assert_eq!(
+            SummonHotkey::from_core_str_for("ctrl+shift+KeyL", Lifo, &[]),
+            Some(SummonHotkey::default_for(Lifo))
+        );
+        // summon が FIFO既定を使い fifo が他へ移っていれば往復する
+        let moved_fifo = SummonHotkey {
+            mods: MOD_CTRL | MOD_ALT,
+            vk: 0x47,
+        };
+        let others = [(Fifo, moved_fifo), (Lifo, SummonHotkey::default_for(Lifo))];
+        assert_eq!(
+            fifo_default.to_core_string_for(Summon, &others).as_deref(),
+            Some("ctrl+shift+KeyF")
+        );
+        assert_eq!(
+            SummonHotkey::from_core_str_for("ctrl+shift+KeyF", Summon, &others),
+            Some(fifo_default)
+        );
+        // 他用途と重複する変換は None。従来APIも既定前提で None
+        assert_eq!(
+            moved_fifo.to_core_string_for(Summon, &others),
+            None
+        );
+        assert_eq!(fifo_default.to_core_string(), None);
+        assert_eq!(SummonHotkey::from_core_str("ctrl+shift+KeyF"), None);
+        assert_eq!(SummonHotkey::from_core_str("ctrl+shift+KeyL"), None);
+    }
+
+    #[test]
+    fn hotkey_settings_sanitize_priority() {
+        // summon が FIFO既定を使い、fifo が既定のまま重複 → fifo は次点
+        let mut settings = Settings::default();
+        settings.summon = SummonHotkey::default_for(HotkeyPurpose::Fifo);
+        let hotkey = settings.hotkey_settings();
+        assert_eq!(hotkey.summon, "ctrl+shift+KeyF");
+        assert_eq!(hotkey.fifo, "ctrl+alt+KeyF");
+        assert_eq!(hotkey.lifo, "ctrl+shift+KeyL");
+        // JSON へ書いて読み戻しても安定する
+        let parsed = Settings::from_json_str(&settings.to_json_string()).unwrap();
+        assert_eq!(parsed.summon, settings.summon);
+        assert_eq!(
+            parsed.fifo,
+            SummonHotkey { mods: MOD_CTRL | MOD_ALT, vk: 0x46 }
+        );
+        // 壊れた fifo は既定へ、読める summon/lifo は活かす
+        let mut settings = Settings::default();
+        settings.fifo = SummonHotkey { mods: MOD_CTRL, vk: 0x46 };
+        let hotkey = settings.hotkey_settings();
+        assert_eq!(hotkey.summon, "ctrl+shift+KeyV");
+        assert_eq!(hotkey.fifo, "ctrl+shift+KeyF");
+        assert_eq!(hotkey.lifo, "ctrl+shift+KeyL");
+    }
+
+    #[test]
+    fn json_old_hotkey_without_fifo_lifo_uses_defaults() {
+        // 旧形式（fifo/lifo 無し）
+        let parsed = Settings::from_json_str(
+            r#"{"hotkey": {"summon": "ctrl+alt+KeyB", "doubleCtrlEnabled": false,
+                           "doubleCtrlIntervalMs": 600}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.summon.vk, 0x42);
+        assert_eq!(parsed.fifo, SummonHotkey::default_for(HotkeyPurpose::Fifo));
+        assert_eq!(parsed.lifo, SummonHotkey::default_for(HotkeyPurpose::Lifo));
+        // 旧形式で summon が FIFO既定 → fifo は次点 ctrl+alt+F
+        let parsed = Settings::from_json_str(
+            r#"{"hotkey": {"summon": "ctrl+shift+KeyF", "doubleCtrlEnabled": true,
+                           "doubleCtrlIntervalMs": 400}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.summon, SummonHotkey::default_for(HotkeyPurpose::Fifo));
+        assert_eq!(
+            parsed.fifo,
+            SummonHotkey { mods: MOD_CTRL | MOD_ALT, vk: 0x46 }
+        );
+        // summon が FIFO既定・fifo が他へ移った保存値はそのまま読める
+        let parsed = Settings::from_json_str(
+            r#"{"hotkey": {"summon": "ctrl+shift+KeyF", "fifo": "ctrl+alt+KeyG",
+                           "lifo": "ctrl+shift+KeyL", "doubleCtrlEnabled": true,
+                           "doubleCtrlIntervalMs": 400}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.summon, SummonHotkey::default_for(HotkeyPurpose::Fifo));
+        assert_eq!(
+            parsed.fifo,
+            SummonHotkey { mods: MOD_CTRL | MOD_ALT, vk: 0x47 }
+        );
+        assert_eq!(parsed.lifo, SummonHotkey::default_for(HotkeyPurpose::Lifo));
+        // 平置き fifo/lifo だけでも受ける
+        let parsed = Settings::from_json_str(
+            r#"{"fifo": "ctrl+alt+KeyG", "lifo": "alt+shift+KeyH"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.fifo.vk, 0x47);
+        assert_eq!(parsed.lifo.vk, 0x48);
+        assert_eq!(parsed.summon, SummonHotkey::default());
+    }
+
+    #[test]
+    fn json_hotkey_duplicates_sanitize_by_priority() {
+        let parsed = Settings::from_json_str(
+            r#"{"hotkey": {"summon": "ctrl+alt+KeyG", "fifo": "ctrl+alt+KeyG",
+                           "lifo": "ctrl+alt+KeyG"}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.summon.vk, 0x47);
+        assert_eq!(parsed.fifo, SummonHotkey::default_for(HotkeyPurpose::Fifo));
+        assert_eq!(parsed.lifo, SummonHotkey::default_for(HotkeyPurpose::Lifo));
+        // 保存し直しても重複が復活しない
+        let reparsed = Settings::from_json_str(&parsed.to_json_string()).unwrap();
+        assert_eq!(reparsed, parsed);
     }
 }

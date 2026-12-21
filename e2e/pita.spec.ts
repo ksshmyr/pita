@@ -193,20 +193,20 @@ test('設定: キー操作一覧と自動貼り付けの既定切替', async ({ 
 
 test('設定: 呼び出しキーをキャプチャで変更でき、衝突は弾かれて永続化される', async ({ page }) => {
   await page.locator('.status-settings').click()
-  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Shift+V')
+  await expect(page.locator('[data-hotkey="summon"]')).toHaveText('Ctrl+Shift+V')
 
   // 内部キー（Ctrl+Shift+X=監視の一時停止）は理由付きで弾かれ、元のまま
-  await page.getByRole('button', { name: '変更', exact: true }).click()
-  await expect(page.locator('.hotkey-kbd')).toContainText('キーを押してください')
+  await page.getByRole('button', { name: '呼び出しキーを変更', exact: true }).click()
+  await expect(page.locator('[data-hotkey="summon"]')).toContainText('キーを押してください')
   await page.keyboard.press('Control+Shift+X')
   await expect(page.locator('.settings-warning')).toContainText('監視の一時停止')
   await page.keyboard.press('Escape')
-  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Shift+V')
+  await expect(page.locator('[data-hotkey="summon"]')).toHaveText('Ctrl+Shift+V')
 
   // 押した組み合わせがそのまま記録される
-  await page.getByRole('button', { name: '変更', exact: true }).click()
+  await page.getByRole('button', { name: '呼び出しキーを変更', exact: true }).click()
   await page.keyboard.press('Control+Alt+B')
-  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Alt+B')
+  await expect(page.locator('[data-hotkey="summon"]')).toHaveText('Ctrl+Alt+B')
   await expect(page.locator('.key-list')).toContainText('代替 Ctrl+Alt+B')
 
   // Ctrl 2回押しの間隔と無効化
@@ -220,15 +220,70 @@ test('設定: 呼び出しキーをキャプチャで変更でき、衝突は弾
   // 再読み込みしても残る
   await page.reload()
   await page.locator('.status-settings').click()
-  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Alt+B')
+  await expect(page.locator('[data-hotkey="summon"]')).toHaveText('Ctrl+Alt+B')
   await expect(page.getByLabel(/Ctrl 2回押しで呼び出す/)).not.toBeChecked()
   await expect(page.locator('.hotkey-interval-value')).toHaveText('450ms')
 
   // 既定に戻せる
   await page.getByRole('button', { name: '既定に戻す' }).click()
-  await expect(page.locator('.hotkey-kbd')).toHaveText('Ctrl+Shift+V')
+  await expect(page.locator('[data-hotkey="summon"]')).toHaveText('Ctrl+Shift+V')
   await expect(page.getByLabel(/Ctrl 2回押しで呼び出す/)).toBeChecked()
   await expect(page.locator('.hotkey-interval-value')).toHaveText('400ms')
+})
+
+test('設定: FIFO/LIFO開始キーをキャプチャで変更でき、変更後のキーで開始する', async ({ page }) => {
+  await page.locator('.status-settings').click()
+  await expect(page.locator('[data-hotkey="fifo"]')).toHaveText('Ctrl+Shift+F')
+  await expect(page.locator('[data-hotkey="lifo"]')).toHaveText('Ctrl+Shift+L')
+
+  // 他用途（LIFO開始）のキーは理由付きで弾かれ、キャプチャは続く
+  await page.getByRole('button', { name: 'FIFO開始キーを変更', exact: true }).click()
+  await expect(page.locator('[data-hotkey="fifo"]')).toContainText('キーを押してください')
+  await page.keyboard.press('Control+Shift+L')
+  await expect(page.locator('.settings-warning')).toContainText('LIFO開始')
+  await expect(page.locator('[data-hotkey="fifo"]')).toContainText('キーを押してください')
+
+  // 自分の現在のキーを押すと無変更で閉じる
+  await page.keyboard.press('Control+Shift+F')
+  await expect(page.locator('[data-hotkey="fifo"]')).toHaveText('Ctrl+Shift+F')
+
+  // FIFO開始を Ctrl+Alt+G、LIFO開始を Ctrl+Alt+H に変更する
+  await page.getByRole('button', { name: 'FIFO開始キーを変更', exact: true }).click()
+  await page.keyboard.press('Control+Alt+G')
+  await expect(page.locator('[data-hotkey="fifo"]')).toHaveText('Ctrl+Alt+G')
+  await expect(page.locator('.key-list')).toContainText('Ctrl+Alt+G')
+  await page.getByRole('button', { name: 'LIFO開始キーを変更', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-hotkey="lifo"]')).toHaveText('Ctrl+Shift+L')
+  await page.getByRole('button', { name: 'LIFO開始キーを変更', exact: true }).click()
+  await page.keyboard.press('Control+Alt+H')
+  await expect(page.locator('[data-hotkey="lifo"]')).toHaveText('Ctrl+Alt+H')
+
+  // 再読み込みしても残る
+  await page.reload()
+  await page.locator('.status-settings').click()
+  await expect(page.locator('[data-hotkey="fifo"]')).toHaveText('Ctrl+Alt+G')
+  await expect(page.locator('[data-hotkey="lifo"]')).toHaveText('Ctrl+Alt+H')
+
+  // 旧キーでは開始せず、新キーで開始する
+  await page.locator('.status-settings').click()
+  await page.locator('.history-search').click()
+  await page.keyboard.press('Control+Shift+F')
+  await expect(page.locator('.queue-bar')).toHaveCount(0)
+  await page.keyboard.press('Control+Alt+G')
+  await expect(page.locator('.queue-bar')).toContainText('FIFO')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.queue-bar')).toHaveCount(0)
+  await page.keyboard.press('Control+Alt+H')
+  await expect(page.locator('.queue-bar')).toContainText('LIFO')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.queue-bar')).toHaveCount(0)
+
+  // 既定に戻すとFIFO/LIFO開始キーも既定に戻る
+  await page.locator('.status-settings').click()
+  await page.getByRole('button', { name: '既定に戻す' }).click()
+  await expect(page.locator('[data-hotkey="fifo"]')).toHaveText('Ctrl+Shift+F')
+  await expect(page.locator('[data-hotkey="lifo"]')).toHaveText('Ctrl+Shift+L')
 })
 
 test('定型文: 追加・編集・削除がエディタでできる', async ({ page }) => {
