@@ -58,8 +58,17 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 
-!define MUI_ICON "..\..\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\..\src-tauri\icons\icon.ico"
+; アイコン: src-tauri\icons\icon.ico はバイナリのためリポジトリに無く、
+; Tauri ジョブが app-icon.svg から生成する。native ジョブには無いので、
+; 無ければ make-icon.ps1 で同じ絵柄を生成して使う。
+!if /FileExists "..\..\src-tauri\icons\icon.ico"
+  !define PITA_ICON "..\..\src-tauri\icons\icon.ico"
+!else
+  !system 'powershell -NoProfile -ExecutionPolicy Bypass -File "${__FILEDIR__}\make-icon.ps1"' = 0
+  !define PITA_ICON "${__FILEDIR__}\icon.ico"
+!endif
+!define MUI_ICON "${PITA_ICON}"
+!define MUI_UNICON "${PITA_ICON}"
 !define MUI_ABORTWARNING
 ; 完了画面でそのまま起動できるようにする（常駐開始）。
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE_NAME}"

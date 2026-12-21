@@ -86,6 +86,15 @@ describe('installer autostart default', () => {
     expect(nativeNsi).toContain('WriteUninstaller')
   })
 
+  it('native NSIS installer generates its icon when the Tauri icon is absent', () => {
+    // src-tauri/icons/icon.ico はバイナリのためリポジトリに無く、
+    // native ジョブでは生成されない。参照だけだと makensis が落ちる。
+    expect(nativeNsi).toContain('!if /FileExists "..\\..\\src-tauri\\icons\\icon.ico"')
+    expect(nativeNsi).toContain('make-icon.ps1')
+    expect(nativeNsi).toContain('!define MUI_ICON "${PITA_ICON}"')
+    expect(nativeNsi).toContain('!define MUI_UNICON "${PITA_ICON}"')
+  })
+
   it('native settings screen has snippet CSV import/export buttons', () => {
     expect(nativeMain).toContain('CSV取り込み')
     expect(nativeMain).toContain('CSV書き出し')

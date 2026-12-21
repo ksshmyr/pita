@@ -26,3 +26,7 @@ dist-ssr
 # Playwright
 test-results/
 playwright-report/
+
+# native インストーラーの生成物（make-icon.ps1 / makensis）
+native/installer/icon.ico
+native/installer/pita-native-setup.exe

@@ -211,6 +211,10 @@ Tauri 版の 3 か所（`docs/updater.md`）と合わせて上げること。
 （Run #33で成功、exe 2,351,104 bytes）。インストーラーは
 `native/installer/pita-native.nsi`（ユーザー単位、自動起動既定オン、
 アンインストールで解除。仕様はスクリプト冒頭コメント）。
+アイコンは `src-tauri/icons/icon.ico`（バイナリのためリポジトリに無く
+Tauri ジョブが生成）が無ければ、コンパイル時に
+`native/installer/make-icon.ps1` が同じ絵柄で
+`native/installer/icon.ico` を生成する。追加のCIステップは不要。
 CIでビルドするには、同ジョブの「Make portable zip」の後、
 「Upload native exe」の前に次の3ステップを挿入し、upload の path に
 `native/installer/pita-native-setup.exe` を1行足す。
