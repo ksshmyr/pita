@@ -21,6 +21,7 @@
 //!                "appRules": [{ "id": "shell-0", "kind": "app",
 //!                               "pattern": "KeePass.exe" }] },
 //!   "sortMode": "recent",
+//!   "theme": "system",
 //!   "hints": { "seen": ["first"], "useCount": 0 }
 //! }
 //! ```
@@ -33,6 +34,9 @@
 //!   [`parse_app_exclude_text`] / [`format_app_exclude_text`] で相互変換する。
 //! - `hints.seen` は core::hint の既読文脈（"first"/"fifo"/"snippets"）。
 //!   `useCount` は初回ヒントの使用回数上限（FIRST_HINT_USE_LIMIT）判定用。
+//! - `theme` は "system"（既定、OS追従）/ "light" / "dark"。
+//!   Tauri 版は OS 追従のみだったが、native 版は手動固定もできる。
+//!   キーが無い旧ファイルは system として読む（後方互換）。
 //! - `paused` が GUI と CLI の pause/resume で共有する唯一の真実。
 //!   常駐 GUI は設定ファイルを定期再読込して CLI の変更を取り込む。
 //!
@@ -141,6 +145,49 @@ impl DisplayPosition {
             1 => DisplayPosition::Center,
             2 => DisplayPosition::Previous,
             _ => DisplayPosition::Cursor,
+        }
+    }
+}
+
+/// 配色の選択。既定は OS 追従（Tauri 版の prefers-color-scheme と同じ）。
+/// 手動固定は native 版の追加で、settings.json の `theme` に保存する。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "OSに合わせる",
+            ThemeMode::Light => "ライト",
+            ThemeMode::Dark => "ダーク",
+        }
+    }
+    pub fn cycle(self) -> Self {
+        match self {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        }
+    }
+    /// settings.json での表現。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(ThemeMode::System),
+            "light" => Some(ThemeMode::Light),
+            "dark" => Some(ThemeMode::Dark),
+            _ => None,
         }
     }
 }
@@ -550,6 +597,8 @@ pub struct Settings {
     /// 自動更新。true なら新版を裏でダウンロード・検証して適用待ちにし、
     /// 適用（置き換え・再起動）はユーザーの確認後だけ行う。既定オン。
     pub auto_update: bool,
+    /// 配色。既定は OS 追従。settings.json の `theme`。
+    pub theme: ThemeMode,
 }
 
 impl Default for Settings {
@@ -570,6 +619,7 @@ impl Default for Settings {
             seen_hints: HashSet::new(),
             hint_use_count: 0,
             auto_update: true,
+            theme: ThemeMode::System,
         }
     }
 }
@@ -679,6 +729,7 @@ impl Settings {
             },
             "sortMode": sort_mode_str(self.sort_mode_dword),
             "autoUpdate": self.auto_update,
+            "theme": self.theme.as_str(),
             "hints": {
                 "seen": seen,
                 "useCount": self.hint_use_count,
@@ -715,6 +766,14 @@ impl Settings {
         }
         if let Some(v) = record.get("autoUpdate").and_then(Value::as_bool) {
             s.auto_update = v;
+        }
+        // theme: キーが無い旧ファイル・未知の値は既定（OS追従）のまま
+        if let Some(theme) = record
+            .get("theme")
+            .and_then(Value::as_str)
+            .and_then(ThemeMode::from_str)
+        {
+            s.theme = theme;
         }
         match record.get("displayPosition") {
             Some(Value::String(v)) => {
@@ -1190,6 +1249,18 @@ pub fn ensure_autostart_default() -> bool {
     false
 }
 
+/// OS のアプリ配色がダークか（Personalize の AppsUseLightTheme）。
+/// 値が無い・読めない場合はライト扱い（Windows の既定）。
+#[cfg(windows)]
+pub fn os_prefers_dark() -> bool {
+    registry::os_prefers_dark()
+}
+
+#[cfg(not(windows))]
+pub fn os_prefers_dark() -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod registry {
     use windows::core::{w, PCWSTR};
@@ -1209,6 +1280,9 @@ mod registry {
     /// Tauri版インストーラーと共有する「既定を適用済み」マーカー。
     const MARKER_KEY: PCWSTR = w!("Software\\ksshmyr\\pita");
     const MARKER_VALUE: PCWSTR = w!("AutostartConfigured");
+    /// OS のアプリ配色（ダークモード）。0 = ダーク、1 = ライト。
+    const PERSONALIZE_KEY: PCWSTR =
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     /// StartupApproved の「有効」値（先頭 0x02 + ゼロ11バイト）。
     const APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -1235,6 +1309,23 @@ mod registry {
         } else {
             None
         }
+    }
+
+    pub fn os_prefers_dark() -> bool {
+        let mut value: u32 = 1;
+        let mut size = 4u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PERSONALIZE_KEY,
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        err == ERROR_SUCCESS && value == 0
     }
 
     pub fn read_string(name: PCWSTR) -> Option<String> {
@@ -1480,6 +1571,7 @@ mod tests {
             seen_hints: HashSet::from([HintContext::First, HintContext::Snippets]),
             hint_use_count: 7,
             auto_update: false,
+            theme: ThemeMode::Dark,
         }
     }
 
@@ -1821,6 +1913,33 @@ mod tests {
         assert_eq!(std::fs::read_to_string(PathBuf::from(backup)).unwrap(), "{broken");
         assert_eq!(Settings::load_from(&path), Settings::default());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn theme_defaults_to_system_and_rejects_unknown() {
+        // キーが無い旧ファイルは OS 追従
+        let parsed = Settings::from_json_str(r#"{"paused": true}"#).unwrap();
+        assert_eq!(parsed.theme, ThemeMode::System);
+        for (raw, want) in [
+            ("system", ThemeMode::System),
+            ("light", ThemeMode::Light),
+            ("dark", ThemeMode::Dark),
+        ] {
+            let parsed =
+                Settings::from_json_str(&format!(r#"{{"theme": "{raw}"}}"#)).unwrap();
+            assert_eq!(parsed.theme, want);
+            assert_eq!(parsed.to_json_value()["theme"], json!(raw));
+        }
+        // 未知の値・型違いは既定へ倒す（他の項目と同じ方針）
+        for raw in [r#"{"theme": "sepia"}"#, r#"{"theme": 1}"#, r#"{"theme": null}"#] {
+            assert_eq!(
+                Settings::from_json_str(raw).unwrap().theme,
+                ThemeMode::System
+            );
+        }
+        assert_eq!(ThemeMode::System.cycle(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.cycle(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.cycle(), ThemeMode::System);
     }
 
     #[test]

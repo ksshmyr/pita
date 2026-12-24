@@ -14,6 +14,7 @@ license = "MIT OR Apache-2.0"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",          # ダークモードのタイトルバー追随
     "Win32_Networking_WinHttp",    # 更新確認 (GitHub Releases API、OSのTLS/プロキシ)
     "Win32_Security_Cryptography", # DPAPI (CryptProtectData/UnprotectData)
     "Win32_System_Com",
@@ -26,6 +27,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation", # GetTickCount64 (Ctrl2回押し)
     "Win32_System_SystemServices", # SS_* 定数がここにある (windows-rs の配置の都合)
     "Win32_System_Threading",      # 単一起動ミューテックス・コピー元プロセス名
+    "Win32_UI_Accessibility",      # AccPropServices（読み上げ名）・ハイコントラスト判定
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs", # バックアップのファイル選択ダイアログ
     "Win32_UI_HiDpi",

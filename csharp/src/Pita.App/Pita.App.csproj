@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <!-- トレイの NotifyIcon は WinForms 標準部品を使う（外部ライブラリを増やさない） -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>pita</AssemblyName>
+    <RootNamespace>Pita.App</RootNamespace>
+    <!-- Linux / macOS でもコンパイル確認できるようにする（実行は Windows のみ） -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- 決定的ビルド: パス差でハッシュが変わりにくくする -->
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <!-- LibraryImport（P/Invoke生成）に必要 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationIcon Condition="Exists('pita.ico')">pita.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Pita.Core\Pita.Core.csproj" />
+    <!-- DPAPI (ProtectedData) は BCL 外なので NuGet。依存はこれ1つだけ -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+    <Resource Include="pita.ico" Condition="Exists('pita.ico')" />
+  </ItemGroup>
+  <!-- pita.ico はバイナリのためリポジトリには pita.ico.b64（テキスト）で置く。
+       Windows ではビルド前に certutil で復号する（native/installer と同じ方式） -->
+  <Target Name="RestoreIcon" BeforeTargets="BeforeBuild"
+          Condition="!Exists('pita.ico') And '$(OS)' == 'Windows_NT'">
+    <Exec Command="certutil -f -decode pita.ico.b64 pita.ico" />
+  </Target>
+</Project>

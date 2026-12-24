@@ -2,6 +2,8 @@
 //!
 //! 現行 Tauri 版の仕様を Win32 標準コントロールで再現する:
 //!   - 420x560、墨色と生成り、高密度。使われないボタンは隠す（任天堂方式）
+//!   - 配色は OS 追従（既定）／ライト／ダーク固定。ハイコントラスト時は
+//!     システム色＋Highlight 枠線（theme モジュール）
 //!   - 検索 EDIT + owner-draw ListBox（画像サムネイル・クイックキー・メタ情報）
 //!   - クリップボード監視（AddClipboardFormatListener + secret 形式除外 +
 //!     コピー元取得によるアプリ単位除外）
@@ -42,6 +44,11 @@ use windows::{
         SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX,
     },
     Win32::System::Threading::CreateMutexW,
+    Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+    Win32::UI::Accessibility::{
+        NotifyWinEvent, CLSID_AccPropServices, HCF_HIGHCONTRASTON, HIGHCONTRASTW,
+        IAccPropServices, PROPID_ACC_NAME,
+    },
     Win32::UI::Controls::*,
     Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow},
     Win32::UI::Input::KeyboardAndMouse::*,
@@ -58,16 +65,10 @@ use pita_native_win32::model::{self, History, Item, ItemKind, Queue, QueueMode, 
 use pita_native_win32::settings::{
     self, DisplayPosition, HotkeyPurpose, Settings, SummonHotkey, AUTOSTART_ARG,
 };
+use pita_native_win32::theme::{self, ForcedColors, Palette};
 
-// ---- 配色: 既存 pita UI v3（墨色と生成り・ライト） ----
-const BG: (u8, u8, u8) = (0xef, 0xe9, 0xdb);
-const SURFACE: (u8, u8, u8) = (0xfb, 0xf8, 0xf1);
-const HOVER_BG: (u8, u8, u8) = (0xf4, 0xee, 0xdf);
-const SUMI: (u8, u8, u8) = (0x26, 0x22, 0x1c);
-const MUTED: (u8, u8, u8) = (0x57, 0x50, 0x46);
-const BORDER: (u8, u8, u8) = (0xd6, 0xcd, 0xb8);
-const ON_SUMI: (u8, u8, u8) = SURFACE;
-const SELECTED_BG: (u8, u8, u8) = (0xe9, 0xdf, 0xc6);
+// ---- 配色: theme モジュール（墨色と生成り。ライト/ダーク/ハイコントラスト） ----
+// 現在の配色は App.palette。設定 theme と OS の状態から resolve する。
 
 // ---- コントロール ID ----
 const ID_EDIT: i32 = 1001;
@@ -101,6 +102,7 @@ const ID_SET_CSV_EXPORT: i32 = 1122;
 const ID_SET_AUTO_UPDATE: i32 = 1123;
 const ID_SET_FIFO_HOTKEY: i32 = 1124;
 const ID_SET_LIFO_HOTKEY: i32 = 1125;
+const ID_SET_THEME: i32 = 1126;
 const ID_ED_GROUP_LABEL: i32 = 1201;
 const ID_ED_GROUP: i32 = 1202;
 const ID_ED_NOTE_LABEL: i32 = 1203;
@@ -193,6 +195,8 @@ struct App {
     // 定型文エディタ
     ed_controls: Vec<HWND>,
     ed_group: HWND,
+    /// グループ候補コンボボックス内の EDIT 子ウィンドウ（キー処理用）
+    ed_group_edit: HWND,
     ed_note: HWND,
     ed_body: HWND,
     ed_delete: HWND,
@@ -216,15 +220,21 @@ struct App {
     set_app_rules: HWND,
     set_auto_update: HWND,
     set_update_check: HWND,
+    set_theme: HWND,
 
     font: HFONT,
     font_small: HFONT,
     brush_bg: HBRUSH,
     brush_surface: HBRUSH,
-    brush_sumi: HBRUSH,
+    brush_accent: HBRUSH,
     brush_border: HBRUSH,
     brush_selected: HBRUSH,
     dpi: u32,
+    /// 現在の配色（theme::resolve の結果）。OS・設定の変化で作り直す
+    palette: Palette,
+    /// OS のアニメーション設定がオフか（reduced-motion 相当）。
+    /// native 版に遷移アニメーションは無く、押下時の文字ずらしだけ止める
+    reduced_motion: bool,
 
     settings: Settings,
     sort_mode: SortMode,
@@ -284,6 +294,14 @@ impl App {
             2 => SortMode::Snippets,
             _ => SortMode::Recent,
         };
+        // SAFETY: OS の配色状態を読むだけ。ウィンドウ生成前でも呼べる
+        let palette = unsafe {
+            theme::resolve(
+                settings.theme,
+                settings::os_prefers_dark(),
+                forced_colors(),
+            )
+        };
         Self {
             instance,
             hwnd: HWND::default(),
@@ -312,6 +330,7 @@ impl App {
             hint_close: HWND::default(),
             ed_controls: Vec::new(),
             ed_group: HWND::default(),
+            ed_group_edit: HWND::default(),
             ed_note: HWND::default(),
             ed_body: HWND::default(),
             ed_delete: HWND::default(),
@@ -333,14 +352,17 @@ impl App {
             set_app_rules: HWND::default(),
             set_auto_update: HWND::default(),
             set_update_check: HWND::default(),
+            set_theme: HWND::default(),
             font: HFONT::default(),
             font_small: HFONT::default(),
             brush_bg: HBRUSH::default(),
             brush_surface: HBRUSH::default(),
-            brush_sumi: HBRUSH::default(),
+            brush_accent: HBRUSH::default(),
             brush_border: HBRUSH::default(),
             brush_selected: HBRUSH::default(),
             dpi: 96,
+            palette,
+            reduced_motion: unsafe { prefers_reduced_motion() },
             settings,
             sort_mode,
             history: History::default(),
@@ -388,6 +410,173 @@ impl App {
 
 fn rgb(c: (u8, u8, u8)) -> COLORREF {
     COLORREF(c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16)
+}
+
+/// ハイコントラスト（forced-colors 相当）ならシステム色を返す。
+unsafe fn forced_colors() -> Option<ForcedColors> {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    SystemParametersInfoW(
+        SPI_GETHIGHCONTRAST,
+        hc.cbSize,
+        Some(&mut hc as *mut HIGHCONTRASTW as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .ok()?;
+    if !hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return None;
+    }
+    unsafe fn sys(index: SYS_COLOR_INDEX) -> (u8, u8, u8) {
+        let c = GetSysColor(index);
+        ((c & 0xff) as u8, ((c >> 8) & 0xff) as u8, ((c >> 16) & 0xff) as u8)
+    }
+    Some(ForcedColors {
+        window: unsafe { sys(COLOR_WINDOW) },
+        window_text: unsafe { sys(COLOR_WINDOWTEXT) },
+        highlight: unsafe { sys(COLOR_HIGHLIGHT) },
+        highlight_text: unsafe { sys(COLOR_HIGHLIGHTTEXT) },
+        gray_text: unsafe { sys(COLOR_GRAYTEXT) },
+    })
+}
+
+/// OS の「アニメーションを表示する」がオフか（prefers-reduced-motion 相当）。
+/// 読めない場合はアニメーションあり扱い（従来動作）。
+unsafe fn prefers_reduced_motion() -> bool {
+    let mut enabled: i32 = 1;
+    let ok = SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        Some(&mut enabled as *mut i32 as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok();
+    ok && enabled == 0
+}
+
+/// palette から地色ブラシを作り直す（旧ブラシは破棄）。
+unsafe fn rebuild_brushes(app: &mut App) {
+    let old = [
+        app.brush_bg,
+        app.brush_surface,
+        app.brush_accent,
+        app.brush_border,
+        app.brush_selected,
+    ];
+    app.brush_bg = CreateSolidBrush(rgb(app.palette.bg));
+    app.brush_surface = CreateSolidBrush(rgb(app.palette.surface));
+    app.brush_accent = CreateSolidBrush(rgb(app.palette.accent));
+    app.brush_border = CreateSolidBrush(rgb(app.palette.border));
+    app.brush_selected = CreateSolidBrush(rgb(app.palette.selected));
+    for brush in old {
+        if !brush.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+}
+
+/// タイトルバーとスクロールバーを配色に追随させる。
+/// ダーク時のスクロールバーは未公開の DarkMode_Explorer テーマを使う
+/// （効かない環境では標準のまま。描画自体は自前なので致命的ではない）。
+unsafe fn apply_theme_to_window(parent: HWND) {
+    let app = &*app_ptr(parent);
+    let dark: i32 = if app.palette.dark { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        parent,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let theme_name: PCWSTR = if app.palette.dark {
+        w!("DarkMode_Explorer")
+    } else {
+        PCWSTR::null()
+    };
+    for hwnd in [
+        app.list,
+        app.edit,
+        app.ed_group,
+        app.ed_note,
+        app.ed_body,
+        app.set_patterns,
+        app.set_app_rules,
+        app.prompt_edit,
+    ] {
+        if !hwnd.0.is_null() {
+            let _ = SetWindowTheme(hwnd, theme_name, PCWSTR::null());
+        }
+    }
+}
+
+/// 設定・OS の状態から配色を決め直し、変わっていれば全面再描画する。
+/// OS のダーク切替（WM_SETTINGCHANGE）・ハイコントラスト切替・
+/// 設定画面での切替・settings.json 外部変更の共通入口。
+unsafe fn refresh_theme(parent: HWND) {
+    let next = {
+        let app = &*app_ptr(parent);
+        theme::resolve(
+            app.settings.theme,
+            settings::os_prefers_dark(),
+            forced_colors(),
+        )
+    };
+    let app = &mut *app_ptr(parent);
+    app.reduced_motion = prefers_reduced_motion();
+    if app.palette == next {
+        return;
+    }
+    app.palette = next;
+    rebuild_brushes(app);
+    apply_theme_to_window(parent);
+    let _ = RedrawWindow(
+        Some(parent),
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+    );
+}
+
+/// スクリーンリーダー向けの名前を付ける（Tauri 版 aria-label 相当）。
+/// 見た目の文字と読み上げ名が違うコントロール（× ボタン、入力欄）用。
+/// 失敗しても起動・操作は止めない。
+unsafe fn set_acc_names(app: &App) {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    // 既に初期化済みなら S_FALSE / RPC_E_CHANGED_MODE が返るだけ
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let Ok(service) =
+        CoCreateInstance::<_, IAccPropServices>(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER)
+    else {
+        return;
+    };
+    let names: [(HWND, &str); 11] = [
+        (app.edit, "履歴を検索"),
+        (app.list, "履歴"),
+        (app.clear_search, "検索をクリア"),
+        (app.hint_close, "ヒントを閉じる"),
+        (app.sort_btn, "並び替え（押すと切り替わります）"),
+        (app.settings_btn, "除外と監視の設定"),
+        (app.ed_group, "定型文のグループ"),
+        (app.ed_note, "定型文のメモ"),
+        (app.ed_body, "定型文の本文"),
+        (app.set_patterns, "除外する文字列"),
+        (app.set_app_rules, "除外するアプリとウィンドウ"),
+    ];
+    for (hwnd, name) in names {
+        if hwnd.0.is_null() {
+            continue;
+        }
+        let wide_name = wide(name);
+        let _ = service.SetHwndPropStr(
+            hwnd,
+            OBJID_CLIENT.0 as u32,
+            0,
+            PROPID_ACC_NAME,
+            PCWSTR(wide_name.as_ptr()),
+        );
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -475,6 +664,8 @@ unsafe fn flash(parent: HWND, message: &str) {
     app.notice = message.to_string();
     let status = app.status;
     set_text(status, message);
+    // aria-live 相当: ステータスの変化を支援技術へ知らせる
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, status, OBJID_CLIENT.0, 0);
     let _ = SetTimer(Some(parent), TIMER_NOTICE, 3000, None);
 }
 
@@ -526,12 +717,15 @@ unsafe fn refilter(parent: HWND) {
         match list_mode {
             ListMode::History => {
                 let visible = app.history.visible_ids(app.sort_mode, &query);
+                // 項目文字列は読み上げ名（owner-draw なので見た目には出ない）
                 let strings = visible
                     .iter()
                     .map(|id| {
                         app.history
                             .get(*id)
-                            .map(|i| i.first_line())
+                            .map(|i| {
+                                model::accessible_label(i, app.selected.contains(&i.id))
+                            })
                             .unwrap_or_default()
                     })
                     .collect();
@@ -893,6 +1087,9 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
         true,
     );
     y += btn_h + gap;
+    // 配色（OS追従/ライト/ダーク）。全幅ボタン1行
+    let _ = MoveWindow(app.set_theme, x, y, w, btn_h, true);
+    y += btn_h + gap;
     // FIFO開始・LIFO開始キー（半分ずつ）
     let _ = MoveWindow(app.set_fifo_hotkey, x, y, half, btn_h, true);
     let _ = MoveWindow(
@@ -947,7 +1144,7 @@ unsafe fn layout_settings(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32)
     // 残りは注記と閉じるボタン（同じ行に並べて重なりを避ける）
     let close_h = scale(24, dpi);
     let close_w = scale(120, dpi);
-    let note_h = (bottom - y).max(scale(36, dpi));
+    let note_h = (bottom - y).max(scale(18, dpi));
     let _ = MoveWindow(note, x, y, w - close_w - gap, note_h, true);
     let _ = MoveWindow(close, x + w - close_w, y, close_w, close_h, true);
 }
@@ -963,7 +1160,10 @@ unsafe fn layout_editor(parent: HWND, x: i32, mut y: i32, w: i32, body_h: i32) {
     let c = &app.ed_controls;
     // [group_label, group, note_label, note, body_label, body, save, cancel, delete]
     for (i, h) in [(0usize, label_h), (1, edit_h), (2, label_h), (3, edit_h), (4, label_h)] {
-        let _ = MoveWindow(c[i], x, y, w, h, true);
+        // コンボボックスの高さはドロップダウン一覧の高さ。閉じた見た目は
+        // フォントで決まるので、候補が数件見える高さを渡して行送りは edit_h
+        let height = if i == 1 { scale(220, dpi) } else { h };
+        let _ = MoveWindow(c[i], x, y, w, height, true);
         y += h + gap;
     }
     let btn_h = scale(32, dpi);
@@ -1115,20 +1315,24 @@ unsafe fn draw_button(parent: HWND, dis: &DRAWITEMSTRUCT) {
     let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
     let disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
     let hovered = app.hover_btn == dis.hwndItem;
+    let palette = app.palette;
     let (fill, text_color, border) = if primary {
-        (SUMI, ON_SUMI, SUMI)
+        (palette.accent, palette.on_accent, palette.accent)
     } else if pressed {
-        (SELECTED_BG, SUMI, MUTED)
+        (palette.selected, palette.text, palette.muted)
     } else if hovered {
-        (HOVER_BG, SUMI, MUTED)
+        (palette.hover, palette.text, palette.muted)
     } else {
-        (SURFACE, SUMI, BORDER)
+        (palette.surface, palette.text, palette.border)
     };
     let inset = RECT { left: rc.left, top: rc.top, right: rc.right - 1, bottom: rc.bottom - 1 };
     round_fill(dis.hDC, inset, scale(6, app.dpi), fill, border);
-    if focused && !primary {
+    if focused {
+        // 主操作でもフォーカスが見えるよう、内側に枠を出す。
+        // ハイコントラストでは太くして確実に分かるようにする
         let f = RECT { left: rc.left + 2, top: rc.top + 2, right: rc.right - 3, bottom: rc.bottom - 3 };
-        let pen = CreatePen(PS_SOLID, 1, rgb(MUTED));
+        let ring = if primary { palette.on_accent } else { palette.accent };
+        let pen = CreatePen(PS_SOLID, if palette.forced_colors { 2 } else { 1 }, rgb(ring));
         let old_p = SelectObject(dis.hDC, HGDIOBJ(pen.0));
         let old_b = SelectObject(dis.hDC, GetStockObject(NULL_BRUSH));
         let _ = RoundRect(dis.hDC, f.left, f.top, f.right, f.bottom, scale(4, app.dpi), scale(4, app.dpi));
@@ -1139,10 +1343,10 @@ unsafe fn draw_button(parent: HWND, dis: &DRAWITEMSTRUCT) {
     let label = get_text(dis.hwndItem);
     let old_font = SelectObject(dis.hDC, HGDIOBJ(app.font.0));
     SetBkMode(dis.hDC, TRANSPARENT);
-    SetTextColor(dis.hDC, rgb(if disabled { MUTED } else { text_color }));
+    SetTextColor(dis.hDC, rgb(if disabled { palette.muted } else { text_color }));
     let mut text = wide_draw(&label);
     let mut trc = rc;
-    if pressed {
+    if pressed && !app.reduced_motion {
         trc.top += 1;
         trc.bottom += 1;
     }
@@ -1192,26 +1396,46 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
     let queue_next = queue_state.map(|(pos, qi)| pos == qi).unwrap_or(false);
     let hovered = app.hover_row == Some(index) && queue_state.is_none();
 
+    let palette = app.palette;
     let bg = if selected_row || multi_selected {
-        SELECTED_BG
+        palette.selected
     } else if hovered {
-        HOVER_BG
+        palette.hover
     } else {
-        SURFACE
+        palette.surface
     };
     let brush = CreateSolidBrush(rgb(bg));
     FillRect(dis.hDC, &rc, brush);
     let _ = DeleteObject(HGDIOBJ(brush.0));
     if selected_row || multi_selected {
         let bar = RECT { right: rc.left + scale(3, app.dpi), ..rc };
-        FillRect(dis.hDC, &bar, app.brush_sumi);
+        FillRect(dis.hDC, &bar, app.brush_accent);
+    }
+    if palette.forced_colors && (selected_row || multi_selected) {
+        // ハイコントラスト: 地の色では示せないので Highlight の枠線で示す
+        // （カーソル行は太く、まとめ選択は細く。Tauri 版 forced-colors と同じ）
+        let width = if selected_row { 2 } else { 1 };
+        let pen = CreatePen(PS_SOLID, width, rgb(palette.accent));
+        let old_p = SelectObject(dis.hDC, HGDIOBJ(pen.0));
+        let old_b = SelectObject(dis.hDC, GetStockObject(NULL_BRUSH));
+        let inset = width / 2;
+        let _ = Rectangle(
+            dis.hDC,
+            rc.left + inset,
+            rc.top + inset,
+            rc.right - inset,
+            rc.bottom - inset,
+        );
+        SelectObject(dis.hDC, old_p);
+        SelectObject(dis.hDC, old_b);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 
     let old_font = SelectObject(dis.hDC, HGDIOBJ(app.font.0));
     SetBkMode(dis.hDC, TRANSPARENT);
     let pad = scale(10, app.dpi);
-    let main_color = if queue_done { MUTED } else { SUMI };
-    let sub_color = MUTED;
+    let main_color = if queue_done { palette.muted } else { palette.text };
+    let sub_color = palette.muted;
 
     // 左端: クイックキー枠（履歴）/ 順番（キュー）
     let left_label = match queue_state {
@@ -1228,9 +1452,9 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
     };
     if !left_label.is_empty() {
         let (fill, border, tc) = if selected_row {
-            (SUMI, SUMI, ON_SUMI)
+            (palette.accent, palette.accent, palette.on_accent)
         } else {
-            (SURFACE, BORDER, MUTED)
+            (palette.surface, palette.border, palette.muted)
         };
         round_fill(dis.hDC, chip, scale(5, app.dpi), fill, border);
         SelectObject(dis.hDC, HGDIOBJ(app.font_small.0));
@@ -1266,7 +1490,7 @@ unsafe fn draw_item(parent: HWND, dis: &DRAWITEMSTRUCT) {
                 right: rc.right - pad - actions_w + scale(26, app.dpi) * (i as i32 + 1),
                 ..rc
             };
-            SetTextColor(dis.hDC, rgb(if i == 0 && item.pinned { SUMI } else { MUTED }));
+            SetTextColor(dis.hDC, rgb(if i == 0 && item.pinned { palette.text } else { palette.muted }));
             let mut t = wide_draw(g);
             let mut trc = cell;
             DrawTextW(dis.hDC, &mut t, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1614,6 +1838,7 @@ unsafe fn check_external_settings_change(parent: HWND) {
         app.hotkey_registered = register_summon(parent, summon);
     }
     tray::add(parent, app.settings.paused);
+    refresh_theme(parent);
     update_bars(parent);
     refresh_status(parent);
 }
@@ -2392,6 +2617,10 @@ unsafe fn sync_settings_controls(parent: HWND) {
         },
     );
     set_text(
+        app.set_theme,
+        &format!("配色: {}（押すと切替）", app.settings.theme.label()),
+    );
+    set_text(
         app.set_position,
         &format!("表示位置: {}", app.settings.display_position.label()),
     );
@@ -2496,6 +2725,17 @@ unsafe fn open_editor(parent: HWND, target: Option<u64>) {
         app.editing_id = target;
         app.editor_snapshot = format!("{group}\u{1}{note}\u{1}{body}");
         app.editor_warned = false;
+        // グループ候補を現在の定型文から作り直す（Tauri 版 datalist 相当）
+        let candidates = model::snippet_group_candidates(&app.history.items);
+        SendMessageW(app.ed_group, CB_RESETCONTENT, None, None);
+        for candidate in &candidates {
+            SendMessageW(
+                app.ed_group,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide(candidate).as_ptr() as isize)),
+            );
+        }
         set_text(app.ed_group, &group);
         set_text(app.ed_note, &note);
         set_text(app.ed_body, &body);
@@ -3705,9 +3945,16 @@ unsafe extern "system" fn control_proc(
     _uid: usize,
     _ref_data: usize,
 ) -> LRESULT {
-    let parent = GetParent(hwnd).unwrap_or_default();
+    let mut parent = GetParent(hwnd).unwrap_or_default();
     if parent.0.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    // グループ候補コンボの EDIT 子は親がコンボ自身。メインウィンドウまで辿る
+    if app_ptr(parent).is_null() {
+        parent = GetParent(parent).unwrap_or_default();
+        if parent.0.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
     }
     let app = app_ptr(parent);
     if app.is_null() {
@@ -3715,7 +3962,7 @@ unsafe extern "system" fn control_proc(
     }
     let is_edit = hwnd == (*app).edit;
     let is_list = hwnd == (*app).list;
-    let in_editor = (*app).ed_controls.contains(&hwnd);
+    let in_editor = (*app).ed_controls.contains(&hwnd) || hwnd == (*app).ed_group_edit;
     let in_prompt = (*app).prompt_controls.contains(&hwnd);
     let is_settings = !is_edit && !is_list && !in_editor && !in_prompt;
 
@@ -3729,7 +3976,7 @@ unsafe extern "system" fn control_proc(
                 rc.left += scale(10, (*app).dpi);
                 let old = SelectObject(hdc, HGDIOBJ((*app).font.0));
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, rgb(MUTED));
+                SetTextColor(hdc, rgb((*app).palette.muted));
                 let mut t = wide_draw("検索…（タイプで絞り込み）");
                 DrawTextW(hdc, &mut t, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SelectObject(hdc, old);
@@ -3800,6 +4047,12 @@ unsafe extern "system" fn control_proc(
             }
             if in_editor {
                 if vk == VK_ESCAPE.0 as u32 {
+                    // 候補一覧が開いているときは一覧を閉じるだけ
+                    if hwnd == (*app).ed_group_edit
+                        && SendMessageW((*app).ed_group, CB_GETDROPPEDSTATE, None, None).0 != 0
+                    {
+                        return DefSubclassProc(hwnd, msg, wparam, lparam);
+                    }
                     close_editor(parent, false);
                     return LRESULT(0);
                 }
@@ -3824,7 +4077,12 @@ unsafe extern "system" fn control_proc(
                                 || GetDlgCtrlID(*h) >= ID_ED_SAVE
                         })
                         .collect();
-                    if let Some(pos) = focusable.iter().position(|h| *h == hwnd) {
+                    let current = if hwnd == (*app).ed_group_edit {
+                        (*app).ed_group
+                    } else {
+                        hwnd
+                    };
+                    if let Some(pos) = focusable.iter().position(|h| *h == current) {
                         let dir = if key_down(VK_SHIFT) { -1isize } else { 1 };
                         let next = (pos as isize + dir).rem_euclid(focusable.len() as isize);
                         let _ = SetFocus(Some(focusable[next as usize]));
@@ -4062,6 +4320,7 @@ unsafe fn apply_fonts(app: &App) {
     ];
     all.extend(app.set_controls.iter().copied());
     all.extend(app.ed_controls.iter().copied());
+    all.push(app.ed_group_edit);
     all.extend(app.prompt_controls.iter().copied());
     all.push(app.add_snippet_btn);
     all.push(app.hint_close);
@@ -4104,7 +4363,7 @@ unsafe fn paint_control_borders(parent: HWND, hdc: HDC) {
         let mut class = [0u16; 32];
         let n = GetClassNameW(ctl, &mut class);
         let name = String::from_utf16_lossy(&class[..n.max(0) as usize]);
-        if name != "Edit" && name != "ListBox" {
+        if name != "Edit" && name != "ListBox" && name != "ComboBox" {
             continue;
         }
         let mut rc = RECT::default();
@@ -4115,8 +4374,10 @@ unsafe fn paint_control_borders(parent: HWND, hdc: HDC) {
         let mut br = POINT { x: rc.right, y: rc.bottom };
         let _ = ScreenToClient(parent, &mut tl);
         let _ = ScreenToClient(parent, &mut br);
-        let border = if ctl == focus { SUMI } else { BORDER };
-        let pen = CreatePen(PS_SOLID, 1, rgb(border));
+        let focused = ctl == focus || ctl == app.ed_group && app.ed_group_edit == focus;
+        let border = if focused { app.palette.accent } else { app.palette.border };
+        let width = if focused && app.palette.forced_colors { 2 } else { 1 };
+        let pen = CreatePen(PS_SOLID, width, rgb(border));
         let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
         let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let _ = RoundRect(hdc, tl.x - 1, tl.y - 1, br.x + 1, br.y + 1,
@@ -4209,8 +4470,32 @@ unsafe fn create_controls(parent: HWND) -> bool {
     app.hint_close = create_control(parent, inst, w!("BUTTON"), w!("×"), WS_TABSTOP.0, ID_HINT_CLOSE);
 
     // 定型文エディタ（グループ・メモ・本文）。設定画面と同じく全面切替。
-    let ed_group_label = create_control(parent, inst, w!("STATIC"), w!("グループ"), SS_LEFT.0 | SS_CENTERIMAGE.0, ID_ED_GROUP_LABEL);
-    app.ed_group = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, ID_ED_GROUP);
+    let ed_group_label = create_control(parent, inst, w!("STATIC"), w!("グループ（候補から選ぶか、そのまま入力）"), SS_LEFT.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0, ID_ED_GROUP_LABEL);
+    // Tauri 版 datalist 相当: 既存グループを候補に出しつつ自由入力もできる
+    app.ed_group = create_control(
+        parent,
+        inst,
+        w!("COMBOBOX"),
+        PCWSTR::null(),
+        WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32,
+        ID_ED_GROUP,
+    );
+    {
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        if SendMessageW(
+            app.ed_group,
+            CB_GETCOMBOBOXINFO,
+            None,
+            Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+        )
+        .0 != 0
+        {
+            app.ed_group_edit = info.hwndItem;
+        }
+    }
     let ed_note_label = create_control(parent, inst, w!("STATIC"), w!("メモ（検索対象）"), SS_LEFT.0 | SS_CENTERIMAGE.0, ID_ED_NOTE_LABEL);
     app.ed_note = create_control(parent, inst, w!("EDIT"), PCWSTR::null(), WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, ID_ED_NOTE);
     let ed_body_label = create_control(parent, inst, w!("STATIC"), w!("本文（{{date}} {{clipboard}} 等のマクロ可）"), SS_LEFT.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0, ID_ED_BODY_LABEL);
@@ -4248,7 +4533,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
     // [paused, autopaste, autostart, double_ctrl, plain, position, hotkey,
     //  fifo_hotkey, lifo_hotkey, reset, minus, plus, interval_label, note, close,
     //  patterns_label, app_label, patterns, app_rules, backup_export,
-    //  backup_import, update_check, csv_import, csv_export, auto_update]
+    //  backup_import, update_check, csv_import, csv_export, auto_update, theme]
     let check = |parent: HWND, text: PCWSTR, id: i32| {
         create_control(
             parent,
@@ -4266,6 +4551,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
     app.set_plain = check(parent, w!("そのままの文字で除外する（オフで正規表現）"), ID_SET_PLAIN);
     app.set_auto_update = check(parent, w!("自動更新（取得まで自動、適用は確認してから）"), ID_SET_AUTO_UPDATE);
     app.set_position = create_control(parent, inst, w!("BUTTON"), w!("表示位置"), WS_TABSTOP.0, ID_SET_POSITION);
+    app.set_theme = create_control(parent, inst, w!("BUTTON"), w!("配色"), WS_TABSTOP.0, ID_SET_THEME);
     app.set_hotkey = create_control(parent, inst, w!("BUTTON"), w!("呼び出しキー"), WS_TABSTOP.0, ID_SET_HOTKEY);
     app.set_fifo_hotkey = create_control(parent, inst, w!("BUTTON"), w!("FIFO開始キー"), WS_TABSTOP.0, ID_SET_FIFO_HOTKEY);
     app.set_lifo_hotkey = create_control(parent, inst, w!("BUTTON"), w!("LIFO開始キー"), WS_TABSTOP.0, ID_SET_LIFO_HOTKEY);
@@ -4284,7 +4570,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         parent,
         inst,
         w!("STATIC"),
-        w!("閉じてもトレイに常駐。終了はトレイ右クリックから。"),
+        w!("閉じてもトレイに常駐します。"),
         SS_LEFT.0 | SS_NOPREFIX.0,
         ID_SET_NOTE,
     );
@@ -4361,6 +4647,7 @@ unsafe fn create_controls(parent: HWND) -> bool {
         set_csv_import,
         set_csv_export,
         app.set_auto_update,
+        app.set_theme,
     ];
 
     if app.edit.0.is_null() || app.list.0.is_null() {
@@ -4383,15 +4670,12 @@ unsafe fn create_controls(parent: HWND) -> bool {
     for hwnd in app.ed_controls.clone() {
         subclass(hwnd);
     }
+    if !app.ed_group_edit.0.is_null() {
+        subclass(app.ed_group_edit);
+    }
     for hwnd in app.prompt_controls.clone() {
         subclass(hwnd);
     }
-    SendMessageW(
-        app.edit,
-        EM_SETCUEBANNER,
-        Some(WPARAM(1)),
-        Some(LPARAM(w!("検索…（タイプで絞り込み）").as_ptr() as isize)),
-    );
     let dpi = app.dpi;
     SendMessageW(
         app.list,
@@ -4515,6 +4799,13 @@ unsafe fn on_command(parent: HWND, id: i32, code: u32) {
                     "自動更新をオフにしました"
                 },
             );
+        }
+        (ID_SET_THEME, BN_CLICKED) => {
+            let app = &mut *app_ptr(parent);
+            app.settings.theme = app.settings.theme.cycle();
+            save_settings(parent);
+            refresh_theme(parent);
+            sync_settings_controls(parent);
         }
         (ID_SET_POSITION, BN_CLICKED) => {
             let app = &mut *app_ptr(parent);
@@ -4693,11 +4984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
             app.hwnd = hwnd;
             app.dpi = GetDpiForWindow(hwnd).max(96);
-            app.brush_bg = CreateSolidBrush(rgb(BG));
-            app.brush_surface = CreateSolidBrush(rgb(SURFACE));
-            app.brush_sumi = CreateSolidBrush(rgb(SUMI));
-            app.brush_border = CreateSolidBrush(rgb(BORDER));
-            app.brush_selected = CreateSolidBrush(rgb(SELECTED_BG));
+            rebuild_brushes(app);
             app.font = make_font(app.dpi, 14);
             app.font_small = make_font(app.dpi, 12);
             app.taskbar_created_msg =
@@ -4705,6 +4992,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if !create_controls(hwnd) {
                 return LRESULT(-1);
             }
+            apply_theme_to_window(hwnd);
+            set_acc_names(&*app_ptr(hwnd));
             hook::set_main_hwnd(hwnd);
             hook::set_double_ctrl(
                 app.settings.double_ctrl_enabled,
@@ -4766,6 +5055,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             layout(hwnd);
             // 起動時点で入っている分も1回拾う（コピー元不明として素通し）
             on_clipboard_update(hwnd, true);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            // OS のダーク切替・ハイコントラスト切替・アニメーション設定に追随
+            refresh_theme(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -4886,20 +5180,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let app = &*app_ptr(hwnd);
-            colorize(wparam, SUMI, SURFACE, app.brush_surface)
+            colorize(wparam, app.palette.text, app.palette.surface, app.brush_surface)
         }
         WM_CTLCOLORSTATIC => {
             let app = &*app_ptr(hwnd);
-            // 空状態ラベルはリスト地、それ以外は生成り地
+            // 空状態ラベルはリスト地、それ以外はウィンドウ地
             if HWND(lparam.0 as *mut c_void) == app.empty_label {
-                colorize(wparam, MUTED, SURFACE, app.brush_surface)
+                colorize(wparam, app.palette.muted, app.palette.surface, app.brush_surface)
             } else {
-                colorize(wparam, MUTED, BG, app.brush_bg)
+                colorize(wparam, app.palette.muted, app.palette.bg, app.brush_bg)
             }
         }
         WM_CTLCOLORBTN => {
             let app = &*app_ptr(hwnd);
-            colorize(wparam, SUMI, BG, app.brush_bg)
+            colorize(wparam, app.palette.text, app.palette.bg, app.brush_bg)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -4948,7 +5242,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             for brush in [
                 app.brush_bg,
                 app.brush_surface,
-                app.brush_sumi,
+                app.brush_accent,
                 app.brush_border,
                 app.brush_selected,
             ] {

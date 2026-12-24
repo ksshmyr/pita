@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <!-- 純粋ロジックだけ。Windows API には触らないので Linux でもテストできる -->
+  </PropertyGroup>
+  <!-- Shift_JIS は .NET 10 では CodePages プロバイダが標準で使える（NU1510）。
+       追加の NuGet 依存は増やさない -->
+</Project>

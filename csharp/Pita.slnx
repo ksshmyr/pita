@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Pita.App/Pita.App.csproj" />
+    <Project Path="src/Pita.Core/Pita.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Pita.Core.Tests/Pita.Core.Tests.csproj" />
+  </Folder>
+</Solution>

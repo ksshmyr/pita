@@ -21,3 +21,5 @@ pub mod settings;
 pub mod icon;
 pub mod png;
 pub mod sync;
+pub mod theme;
+pub mod icon_resource;

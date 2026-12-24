@@ -87,8 +87,8 @@ GUI-CLI同期、設定統合）を実装した。
 ## 残る未実装
 
 - 自動更新の署名有効化（鍵生成・公開鍵設定・CI署名。所有者PC作業）
-- exeファイル自体のアイコン埋め込み（.ico／リソース。snapshot pushでは
-  バイナリを送れないため、CIか実機側の作業になる）
+- exeファイル自体のアイコン埋め込みは 2026-12-24 に build.rs 方式で
+  実装済み（末尾の節参照）。MSVC実リンクはCI初回ビルドで要確認
 
 ## CI
 
@@ -132,3 +132,56 @@ hover/押下/フォーカス状態、主操作だけ墨地）、選択行は墨�
 - 設定画面に「CSV取り込み」「CSV書き出し」ボタンを追加。CLIの
   templates import/export と同じcore処理（UTF-8 / Shift_JIS取り込み、
   書き出しはExcel向けBOM付きUTF-8、Tauri版と同じ）。
+
+## ダークモード・exeアイコン・グループ候補・アクセシビリティ（2026-12-24、Wineで確認）
+
+Tauri版との残る差分のうち実機なしで検証できるものを埋めた。
+
+- ダークモード: 設定 `theme`（settings.json、"system" 既定＝OS追従 /
+  "light" / "dark" 固定。キーが無い旧ファイルは system として読む）。
+  設定画面に「配色」ボタンを追加し、押すたび OS追従→ライト→ダークを
+  巡回して即時反映＋保存。OS側の切替は WM_SETTINGCHANGE 等で追随し、
+  settings.json の外部変更でも取り込む。配色は `native/src/theme.rs`
+  （墨色と生成りを反転。文字・弱い文字とも地色に対して WCAG AA
+  4.5:1 以上をテストで検証）。タイトルバーは DWM の
+  immersive dark mode、スクロールバーは DarkMode_Explorer テーマで追随
+  （Wine ではどちらも効かず白いまま。実機未検証）。チェックボックスの
+  箱は OS 標準描画のまま（ダークでも白い箱）。
+- ハイコントラスト（forced-colors 相当）: SPI_GETHIGHCONTRAST が有効なら
+  設定より優先してシステム色（COLOR_WINDOW 等）だけを使い、選択行は
+  地色ではなく Highlight の枠線（カーソル太・まとめ選択細）で示す。
+  フォーカス枠も太くする。Wine では再現できず未検証（配色決定は
+  theme.rs のテストで検証）。
+- reduced-motion 相当: SPI_GETCLIENTAREAANIMATION がオフなら押下時の
+  文字ずらしを止める。native 版に遷移アニメーションは元々無い。
+- exeアイコン埋め込み: build.rs が `installer/icon.ico.b64`（certutil形式、
+  インストーラーと共用）を復号し、`native/src/icon_resource.rs` で
+  RT_ICON×6＋RT_GROUP_ICON＋RT_MANIFEST の .res を生成してリンカへ渡す。
+  rc.exe・外部クレート不要で CI（MSVC）でもそのまま埋め込める想定
+  （link.exe は .res を直接受ける。生成 .res は llvm-cvtres で変換可能を
+  確認）。GNU（Wine確認用）は windres で COFF 化してから渡し、変換
+  できない環境では警告を出してアイコン無しで通す。マニフェストは
+  従来の /MANIFEST:EMBED から .res 内 RT_MANIFEST へ一本化した
+  （GNUビルドでも Common Controls v6 が効くようになり、検索欄の
+  プレースホルダが cue banner と自前描画で二重に出る不具合が
+  顕在化したため cue banner を外した）。
+  GNU exe の PE リソースに ICON/GROUP_ICON/MANIFEST が入ることを
+  llvm-readobj で確認。MSVC 実リンクは CI 初回ビルドで要確認。
+- 定型文エディタのグループ候補: グループ欄を編集可能コンボボックス化し、
+  ピン留め定型文の既存グループ（重複なし・名前順、Tauri版 datalist と
+  同じ規則）を候補に出す。自由入力も可。一覧表示中の Esc は一覧だけ
+  閉じ、もう一度 Esc でエディタを閉じる。
+- アクセシビリティ（aria 相当）: ListBox 項目文字列を読み上げ名にした
+  （「定型文、グループ 住所、メモ …、本文先頭、N行、まとめ選択中」。
+  owner-draw なので見た目には出ない）。×ボタン・検索欄・リスト・
+  エディタ各欄・除外欄には AccPropServices で名前を付け、ステータスの
+  一時通知は NotifyWinEvent（aria-live 相当）で知らせる。
+  スクリーンリーダー実機（ナレーター等）は未検証。
+- 検証: `cargo test --lib` 334件全合格（従来323＋11）。
+  `cargo check --target x86_64-pc-windows-msvc --all-targets` 警告0。
+  Wine でダーク（固定・OS追随の両方）／ライト切替・設定画面・
+  エディタ＋グループ候補を撮影確認
+  （~/workspace/pita-native-dark-*.png、pita-native-editor*.png）。
+  実機未検証: タイトルバー/スクロールバーのダーク追随、ハイコントラスト
+  実表示、ナレーター読み上げ、MSVC実リンクでのアイコン表示、IME・
+  フック・トレイ・EDR（従来どおり）。

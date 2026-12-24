@@ -527,6 +527,45 @@ pub fn preview(item: &Item) -> String {
     }
 }
 
+/// 定型文エディタのグループ候補（Tauri 版 datalist と同じ規則:
+/// ピン留め項目のグループだけ、重複なし、名前順）。
+/// core::templates::snippet_groups のシェル表現版。
+pub fn snippet_group_candidates(items: &[Item]) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for item in items {
+        let group = item.group.trim();
+        if item.pinned && !group.is_empty() && !groups.iter().any(|g| g == group) {
+            groups.push(group.to_string());
+        }
+    }
+    groups.sort();
+    groups
+}
+
+/// スクリーンリーダー向けの項目名（Tauri 版 aria-label 相当）。
+/// owner-draw ListBox の項目文字列として入れ、見た目には出ない。
+/// 本文先頭だけでは定型文か・何行か・まとめ選択中かが伝わらないため補う。
+pub fn accessible_label(item: &Item, multi_selected: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if item.pinned {
+        parts.push("定型文".to_string());
+    }
+    if !item.group.trim().is_empty() {
+        parts.push(format!("グループ {}", item.group.trim()));
+    }
+    if !item.note.trim().is_empty() {
+        parts.push(format!("メモ {}", item.note.trim()));
+    }
+    parts.push(preview(item));
+    if item.line_count() > 1 {
+        parts.push(format!("{}行", item.line_count()));
+    }
+    if multi_selected {
+        parts.push("まとめ選択中".to_string());
+    }
+    parts.join("、")
+}
+
 const QUICK_KEYS: &[u8] = b"123456789abcdefghijklmnopqrstuvwxyz";
 
 /// 行の左端に出す1キー選択のキー（Alt+このキー）。
@@ -611,6 +650,41 @@ mod tests {
         history.items[0].text = "新しい本文".into();
         assert_eq!(history.visible_ids(SortMode::Recent, "古い").len(), 0);
         assert_eq!(history.visible_ids(SortMode::Recent, "新しい").len(), 1);
+    }
+
+    #[test]
+    fn group_candidates_only_pinned_unique_sorted() {
+        let mut history = history_with(&["a", "b", "c", "d", "e"]);
+        // items は新しい順: e d c b a
+        history.items[0].group = "通常側".into(); // 未ピン留めは候補に出ない
+        history.items[1].pinned = true;
+        history.items[1].group = "連絡".into();
+        history.items[2].pinned = true;
+        history.items[2].group = "住所".into();
+        history.items[3].pinned = true;
+        history.items[3].group = "連絡".into(); // 重複は1つ
+        history.items[4].pinned = true;
+        history.items[4].group = "  ".into(); // 空白だけは出ない
+        assert_eq!(
+            snippet_group_candidates(&history.items),
+            ["住所", "連絡"]
+        );
+        assert!(snippet_group_candidates(&[]).is_empty());
+    }
+
+    #[test]
+    fn accessible_label_carries_kind_group_note_and_selection() {
+        let mut history = history_with(&["一行目\n二行目"]);
+        assert_eq!(accessible_label(&history.items[0], false), "一行目、2行");
+        history.items[0].pinned = true;
+        history.items[0].group = "連絡".into();
+        history.items[0].note = "朝の挨拶".into();
+        assert_eq!(
+            accessible_label(&history.items[0], true),
+            "定型文、グループ 連絡、メモ 朝の挨拶、一行目、2行、まとめ選択中"
+        );
+        history.add_image(vec![1], 8, 800, 600, 2_000);
+        assert_eq!(accessible_label(&history.items[0], false), "画像 800×600");
     }
 
     #[test]
